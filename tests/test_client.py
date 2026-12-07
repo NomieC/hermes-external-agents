@@ -142,6 +142,44 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(ClientError):
                 client.chat.completions.create(messages=request["messages"])
 
+    def test_hea_reasoning_effort_respects_effort_explicit(self):
+        from hea_runtime.client import AGYClient
+        configurations = []
+
+        class Runner:
+            def __init__(self, config):
+                configurations.append(config)
+
+            def run(self, prompt):
+                return SimpleNamespace(response="done", status="SUCCESS", returncode=0)
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as root:
+            client = AGYClient(workspace=root, data_dir=Path(root) / "private", runner_factory=Runner)
+            client.chat.completions.create(
+                messages=[{"role": "user", "content": "Task"}],
+                extra_body={
+                    "hea_job": "a" * 32, "hea_session": "child-one", "hea_workspace": root,
+                    "hea_reasoning_effort": "high",
+                    "hea_settings": {"allow_external_tools": True, "executable": "fixture-agy", "effort": "low"},
+                },
+            )
+            client.chat.completions.create(
+                messages=[{"role": "user", "content": "Task"}],
+                extra_body={
+                    "hea_job": "b" * 32, "hea_session": "child-one", "hea_workspace": root,
+                    "hea_reasoning_effort": "high",
+                    "hea_settings": {
+                        "allow_external_tools": True, "executable": "fixture-agy",
+                        "effort": "medium", "effort_explicit": True,
+                    },
+                },
+            )
+            self.assertEqual(configurations[0].effort, "high")
+            self.assertEqual(configurations[1].effort, "medium")
+
     def test_empty_vendor_success_is_failed_and_cannot_be_replayed(self):
         from hea_runtime.client import AGYClient, ClientError
         launches = []

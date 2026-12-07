@@ -682,9 +682,9 @@ class AGYRunner:
                 f"{self.config.timeout_seconds:g}s"]
         if self.config.model:
             argv.extend(["--model", self.config.model])
-        if self.config.effort != "low":
-            raise AGYError("Only low effort is allowed in this test adapter")
-        argv.extend(["--effort", "low"])
+        if self.config.effort not in ("low", "medium", "high", "xhigh", "max"):
+            raise AGYError("Invalid AGY effort level.")
+        argv.extend(["--effort", self.config.effort])
         # AGY 1.5.x rejects {} / non-object roots before opening a conversation.
         # Those contracts remain in the prompt and are validated by Hermes.
         if self.config.json_schema is not None and self.config.json_schema.get("type") == "object":

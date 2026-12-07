@@ -72,16 +72,22 @@ class BackendTests(unittest.TestCase):
                         "executable": sys.executable, "model": "gemini-4-hydrogen-low", "effort": "low"}
             provider = module.ExternalAgentsBackend(lambda key, default=None: settings.get(key, default),
                                                     get_terminal_backend=lambda: "local")
-            route = provider.route_task({"goal": "test"}, {})
-            routed = route["request_overrides"]["extra_body"]["hea_settings"]
-            self.assertEqual(routed["model"], "gemini-4-hydrogen-low")
-            self.assertEqual(routed["effort"], "low")
-            for key, value in (("model", ""), ("effort", "high")):
-                saved = settings[key]
-                settings[key] = value
-                with self.assertRaises(DelegationRouteError):
-                    provider.route_task({"goal": "test"}, {})
-                settings[key] = saved
+            for effort in ("low", "medium", "high", "xhigh", "max"):
+                with self.subTest(effort=effort):
+                    settings["effort"] = effort
+                    route = provider.route_task({"goal": "test"}, {})
+                    routed = route["request_overrides"]["extra_body"]["hea_settings"]
+                    self.assertEqual(routed["model"], "gemini-4-hydrogen-low")
+                    self.assertEqual(routed["effort"], effort)
+                    self.assertTrue(routed["effort_explicit"])
+            settings["effort"] = "low"
+            for key, value in (("model", ""), ("effort", "invalid"), ("effort", True)):
+                with self.subTest(key=key, value=value):
+                    saved = settings[key]
+                    settings[key] = value
+                    with self.assertRaises(DelegationRouteError):
+                        provider.route_task({"goal": "test"}, {})
+                    settings[key] = saved
 
     def test_registered_route_is_an_explicit_nonfallback_agy_job(self):
         spec = importlib.util.spec_from_file_location("hea_backend_test", ROOT / "backend.py")
@@ -286,7 +292,19 @@ class BackendTests(unittest.TestCase):
                 {"goal": "test"},
                 {"provider": "external-agents-agy", "model": "gemini-4-neon-high"},
             )
-            self.assertEqual(route["request_overrides"]["extra_body"]["hea_settings"]["model"], "gemini-4-neon-high")
+            routed = route["request_overrides"]["extra_body"]["hea_settings"]
+            self.assertEqual(routed["model"], "gemini-4-neon-high")
+            self.assertEqual(routed["effort"], "low")
+            self.assertFalse(routed["effort_explicit"])
+            for delegated_effort, expected in (("high", "high"), ("minimal", "low"), ("ultra", "max"), (False, "low")):
+                with self.subTest(delegated_effort=delegated_effort):
+                    effort_route = provider.route_task(
+                        {"goal": "test"},
+                        {"provider": "external-agents-agy", "model": "gemini-4-neon", "reasoning_effort": delegated_effort},
+                    )
+                    effort_routed = effort_route["request_overrides"]["extra_body"]["hea_settings"]
+                    self.assertEqual(effort_routed["effort"], expected)
+                    self.assertTrue(effort_routed["effort_explicit"])
             settings["model"] = "gemini-4-hydrogen-low"
             override_route = provider.route_task(
                 {"goal": "test"},
@@ -300,6 +318,8 @@ class BackendTests(unittest.TestCase):
             for bad_cfg in (
                 {"provider": "external-agents-agy", "model": "agy-default"},
                 {"provider": "external-agents-agy", "model": "gemini 4"},
+                {"provider": "external-agents-agy", "model": "gemini-4-neon", "reasoning_effort": "invalid"},
+                {"provider": "external-agents-agy", "model": "gemini-4-neon", "reasoning_effort": True},
                 {"provider": "other", "model": "gemini-4-neon-high"},
             ):
                 with self.subTest(bad_cfg=bad_cfg):

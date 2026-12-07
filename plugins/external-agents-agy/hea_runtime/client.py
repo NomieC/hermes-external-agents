@@ -25,6 +25,23 @@ class ClientError(RuntimeError):
         self.code = code
 
 
+_AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _normalize_agy_effort(value):
+    """Normalize AGY reasoning effort, mapping none/minimal->low and ultra->max."""
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if normalized in _AGY_EFFORTS:
+        return normalized
+    if normalized in ("none", "minimal"):
+        return "low"
+    if normalized == "ultra":
+        return "max"
+    return None
+
+
 _SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _ACCESS_ALLOWED_ACE_TYPE, _ACCESS_DENIED_ACE_TYPE = 0, 1
@@ -744,12 +761,17 @@ class AGYClient:
         cached = self._run_db(_claim)
         if cached is not None:
             return self._completion(cached, model)
+        effort = settings.get("effort", "low")
+        if not settings.get("effort_explicit"):
+            reasoning_effort = _normalize_agy_effort(body.get("hea_reasoning_effort"))
+            if reasoning_effort is not None:
+                effort = reasoning_effort
         config = SimpleNamespace(command=settings.get("executable", "agy"), workspace=workspace,
                                  mode=settings.get("mode", "plan"),
                                  timeout_seconds=settings.get("timeout_seconds", 180),
                                  max_output_bytes=settings.get("max_output_bytes", 4_000_000),
                                  model=settings.get("model", "" if model == "agy-default" else model),
-                                 effort=settings.get("effort", "low"), json_schema=schema,
+                                 effort=effort, json_schema=schema,
                                  event_callback=lambda event: self._progress(token, session, event))
         runner = None
         started = time.monotonic()

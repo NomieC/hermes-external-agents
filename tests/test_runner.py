@@ -49,6 +49,23 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(json.loads(args_file.read_text()), ["--print", "hello", "--output-format", "stream-json", "--mode", "plan", "--sandbox", "--print-timeout", "180s", "--model", "model-x", "--effort", "low"])
             self.assertEqual(runner.launch_count, 1)
 
+    def test_effort_forwarding_and_invalid_effort_rejected(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            root = Path(temp)
+            args_file = root / "args.json"
+            body = (f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+                    "print(json.dumps({'event':'init'}), flush=True)\n" + SUCCESS)
+            runner = self.make_runner(root, body, model="model-x", effort="high")
+            result = runner.run("hello")
+            self.assertEqual(result, RunResult(response="ok", status="SUCCESS", returncode=0))
+            argv = json.loads(args_file.read_text())
+            self.assertEqual(argv[argv.index("--effort") + 1], "high")
+            for bad_effort in ("invalid", True):
+                with self.subTest(bad_effort=bad_effort):
+                    bad_runner = self.make_runner(root, SUCCESS, effort=bad_effort)
+                    with self.assertRaisesRegex(AGYError, "Invalid AGY effort level"):
+                        bad_runner.run("hello")
+
     def test_empty_schema_uses_prompt_contract_not_unsupported_vendor_flag(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

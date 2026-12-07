@@ -51,9 +51,15 @@ class ProviderTests(unittest.TestCase):
         spec.loader.exec_module(module)
         profile = module.AGYProfile()
         self.assertTrue(profile.supports_model_listing)
-        self.assertIn("gemini-4-neon-high", profile.fallback_models)
-        self.assertIn("claude-sonnet-5-5-high", profile.fallback_models)
+        self.assertIn("gemini-4-neon", profile.fallback_models)
+        self.assertIn("claude-sonnet-5-5", profile.fallback_models)
+        self.assertNotIn("gemini-4-neon-high", profile.fallback_models)
         self.assertNotIn("agy-default", profile.fallback_models)
+        self.assertEqual(profile.supported_reasoning_efforts("gemini-4-neon"), ("low", "medium", "high", "xhigh"))
+        self.assertEqual(profile.supported_reasoning_efforts("gemini-4-neon-high"), ("low", "medium", "high", "xhigh"))
+        self.assertEqual(profile.supported_reasoning_efforts("gemini-pro-orchestrator-neon"), ())
+        self.assertIsNone(profile.supported_reasoning_efforts("unknown-model"))
+        self.assertEqual(profile._setup_reasoning_efforts("claude-sonnet-5-5"), ("low", "medium", "high"))
 
     def test_fetch_and_discover_models_parses_agy_output_and_caches(self):
         import subprocess
@@ -65,7 +71,8 @@ class ProviderTests(unittest.TestCase):
         stdout = (
             "Fetching available models...\n"
             "gemini-4-neon-high\tGemini 4 Neon (High)\n"
-            "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n"
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+            "gemini-pro-orchestrator-neon\tGemini Pro Orchestrator Neon\n"
             "bad id with space\tIgnored\n"
             "gemini-4-neon-high\tDuplicate\n"
         )
@@ -78,15 +85,34 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(
                 rows,
                 [
-                    {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
-                    {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
+                    {"id": "gemini-4-neon", "label": "Gemini 4 Neon"},
+                    {"id": "gemini-pro-orchestrator-neon", "label": "Gemini Pro Orchestrator Neon"},
                 ],
             )
-            self.assertEqual(profile.fetch_models(), ["gemini-4-neon-high", "claude-sonnet-5-5-high"])
+            self.assertEqual(profile.fetch_models(), ["gemini-4-neon", "gemini-pro-orchestrator-neon"])
+            self.assertEqual(profile.supported_reasoning_efforts("gemini-4-neon"), ("low", "high"))
+            self.assertEqual(profile._setup_reasoning_efforts("gemini-4-neon"), ("low", "high"))
+            self.assertEqual(profile.supported_reasoning_efforts("gemini-pro-orchestrator-neon"), ())
             self.assertEqual(run_mock.call_count, 1)
             profile.invalidate_catalog_cache()
-            self.assertEqual(profile.fetch_models(), ["gemini-4-neon-high", "claude-sonnet-5-5-high"])
+            self.assertEqual(profile.fetch_models(), ["gemini-4-neon", "gemini-pro-orchestrator-neon"])
             self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(
+            profile.build_extra_body(session_id="child-one", reasoning_config={"effort": "high"}),
+            {"hea_session": "child-one", "hea_reasoning_effort": "high"},
+        )
+        self.assertEqual(
+            profile.build_extra_body(session_id="child-one", reasoning_config={"enabled": False, "effort": "high"}),
+            {"hea_session": "child-one", "hea_reasoning_effort": "none"},
+        )
+        self.assertEqual(
+            profile.build_extra_body(session_id="child-one", reasoning_config={"effort": "none"}),
+            {"hea_session": "child-one", "hea_reasoning_effort": "none"},
+        )
+        self.assertEqual(
+            profile.build_extra_body(session_id="child-one", reasoning_config={}),
+            {"hea_session": "child-one"},
+        )
 
     def test_model_discovery_fails_open_on_error_and_rejects_windows_cmd(self):
         import os

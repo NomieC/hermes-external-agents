@@ -36,6 +36,26 @@ def _resolve_executable(command):
     return os.path.abspath(resolved)
 
 
+_AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _normalize_effort(value, *, from_delegation=False):
+    """Validate AGY effort from plugin settings or delegation config."""
+    if isinstance(value, bool):
+        return "low" if (from_delegation and value is False) else None
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if normalized in _AGY_EFFORTS:
+        return normalized
+    if from_delegation:
+        if normalized in ("none", "minimal"):
+            return "low"
+        if normalized == "ultra":
+            return "max"
+    return None
+
+
 class ExternalAgentsBackend(DelegationProvider):
     @property
     def name(self):
@@ -82,12 +102,18 @@ class ExternalAgentsBackend(DelegationProvider):
         mode = self.get_setting("mode", "plan")
         timeout = self.get_setting("timeout_seconds", 180)
         cap = self.get_setting("max_output_bytes", 4_000_000)
+        is_agy_delegation = isinstance(config, dict) and config.get("provider") == "external-agents-agy"
         model = self.get_setting("model", "")
-        if isinstance(config, dict) and config.get("provider") == "external-agents-agy":
+        if is_agy_delegation:
             delegated_model = config.get("model")
             if isinstance(delegated_model, str) and delegated_model.strip() and delegated_model != "agy-default":
                 model = delegated_model
-        effort = self.get_setting("effort", "low")
+        if is_agy_delegation and "reasoning_effort" in config and config["reasoning_effort"] not in (None, ""):
+            effort = _normalize_effort(config["reasoning_effort"], from_delegation=True)
+            effort_explicit = True
+        else:
+            effort = _normalize_effort(self.get_setting("effort", "low"), from_delegation=False)
+            effort_explicit = self.get_setting("effort", None) not in (None, "")
         if (
             not isinstance(model, str)
             or not model.strip()
@@ -96,15 +122,16 @@ class ExternalAgentsBackend(DelegationProvider):
             or model == "agy-default"
         ):
             raise DelegationRouteError("Set an explicit AGY model; automatic selection is disabled.")
-        if effort != "low":
-            raise DelegationRouteError("Only low effort is allowed in this test adapter.")
+        if effort is None:
+            raise DelegationRouteError("Set effort to one of: low, medium, high, xhigh, max.")
         if mode not in ("plan", "accept-edits"):
             raise DelegationRouteError("Use plan or accept-edits mode.")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 3600:
             raise DelegationRouteError("Set timeout_seconds between 1 and 3600.")
         if isinstance(cap, bool) or not isinstance(cap, int) or not 1024 <= cap <= 16_000_000:
             raise DelegationRouteError("Set max_output_bytes between 1024 and 16000000.")
-        settings = dict(executable=executable, mode=mode, model=model, effort=effort, timeout_seconds=timeout,
+        settings = dict(executable=executable, mode=mode, model=model, effort=effort,
+                        effort_explicit=effort_explicit, timeout_seconds=timeout,
                         max_output_bytes=cap, allow_external_tools=True)
         return {"provider": "external-agents-agy", "model": "agy-default", "fallback_providers": [],
                 "label": "AGY external worker", "api_mode": "chat_completions",
