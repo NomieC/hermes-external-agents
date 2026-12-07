@@ -44,6 +44,82 @@ class ProviderTests(unittest.TestCase):
         self.assertFalse(verdict["retryable"])
         self.assertFalse(verdict["should_fallback"])
 
+    def test_profile_exposes_model_listing_and_curated_fallbacks(self):
+        spec = importlib.util.spec_from_file_location("hea_provider_catalog_meta", ROOT / "provider_profile.py")
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        profile = module.AGYProfile()
+        self.assertTrue(profile.supports_model_listing)
+        self.assertIn("gemini-4-neon-high", profile.fallback_models)
+        self.assertIn("claude-sonnet-5-5-high", profile.fallback_models)
+        self.assertNotIn("agy-default", profile.fallback_models)
+
+    def test_fetch_and_discover_models_parses_agy_output_and_caches(self):
+        import subprocess
+        spec = importlib.util.spec_from_file_location("hea_provider_discover_test", ROOT / "provider_profile.py")
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        profile = module.AGYProfile()
+        stdout = (
+            "Fetching available models...\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n"
+            "bad id with space\tIgnored\n"
+            "gemini-4-neon-high\tDuplicate\n"
+        )
+        completed = subprocess.CompletedProcess([sys.executable, "models"], 0, stdout=stdout, stderr="")
+        with (
+            patch.object(module, "_resolve_agy_executable", return_value=sys.executable),
+            patch.object(module.subprocess, "run", return_value=completed) as run_mock,
+        ):
+            rows = profile.discover_models()
+            self.assertEqual(
+                rows,
+                [
+                    {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+                    {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
+                ],
+            )
+            self.assertEqual(profile.fetch_models(), ["gemini-4-neon-high", "claude-sonnet-5-5-high"])
+            self.assertEqual(run_mock.call_count, 1)
+            profile.invalidate_catalog_cache()
+            self.assertEqual(profile.fetch_models(), ["gemini-4-neon-high", "claude-sonnet-5-5-high"])
+            self.assertEqual(run_mock.call_count, 2)
+
+    def test_model_discovery_fails_open_on_error_and_rejects_windows_cmd(self):
+        import os
+        import subprocess
+        import tempfile
+        spec = importlib.util.spec_from_file_location("hea_provider_fail_test", ROOT / "provider_profile.py")
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        profile = module.AGYProfile()
+        failed = subprocess.CompletedProcess([sys.executable, "models"], 1, stdout="", stderr="err")
+        with (
+            patch.object(module, "_resolve_agy_executable", return_value=sys.executable),
+            patch.object(module.subprocess, "run", return_value=failed),
+        ):
+            self.assertIsNone(profile.discover_models())
+            self.assertIsNone(profile.fetch_models())
+        with (
+            patch.object(module, "_resolve_agy_executable", return_value=sys.executable),
+            patch.object(module.subprocess, "run", side_effect=subprocess.TimeoutExpired(["agy", "models"], 1)),
+        ):
+            self.assertIsNone(profile.fetch_models())
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd_path = Path(tmp) / "agy.cmd"
+            cmd_path.write_text("@echo off\n", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"HERMES_EXTERNAL_AGENTS_AGY_COMMAND": str(cmd_path)}),
+                patch.object(module.os, "name", "nt"),
+                patch.object(module.subprocess, "run") as run_mock,
+            ):
+                self.assertIsNone(profile.fetch_models())
+                run_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -270,6 +270,42 @@ class BackendTests(unittest.TestCase):
                 module.handle_cli(args)
         self.assertEqual(closed, ["closed"])
 
+    def test_route_task_uses_delegation_model_for_external_agents_agy(self):
+        from agent.delegation_provider import DelegationRouteError
+        spec = importlib.util.spec_from_file_location("hea_backend_delegated_model_test", ROOT / "backend.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as workspace:
+            settings = {"workspace": workspace, "allow_external_tools": True, "executable": sys.executable}
+            provider = module.ExternalAgentsBackend(
+                lambda key, default=None: settings.get(key, default),
+                get_terminal_backend=lambda: "local",
+            )
+            route = provider.route_task(
+                {"goal": "test"},
+                {"provider": "external-agents-agy", "model": "gemini-4-neon-high"},
+            )
+            self.assertEqual(route["request_overrides"]["extra_body"]["hea_settings"]["model"], "gemini-4-neon-high")
+            settings["model"] = "gemini-4-hydrogen-low"
+            override_route = provider.route_task(
+                {"goal": "test"},
+                {"provider": "external-agents-agy", "model": "claude-sonnet-5-5-high"},
+            )
+            self.assertEqual(
+                override_route["request_overrides"]["extra_body"]["hea_settings"]["model"],
+                "claude-sonnet-5-5-high",
+            )
+            del settings["model"]
+            for bad_cfg in (
+                {"provider": "external-agents-agy", "model": "agy-default"},
+                {"provider": "external-agents-agy", "model": "gemini 4"},
+                {"provider": "other", "model": "gemini-4-neon-high"},
+            ):
+                with self.subTest(bad_cfg=bad_cfg):
+                    with self.assertRaises(DelegationRouteError):
+                        provider.route_task({"goal": "test"}, bad_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,8 +83,18 @@ class ExternalAgentsBackend(DelegationProvider):
         timeout = self.get_setting("timeout_seconds", 180)
         cap = self.get_setting("max_output_bytes", 4_000_000)
         model = self.get_setting("model", "")
+        if isinstance(config, dict) and config.get("provider") == "external-agents-agy":
+            delegated_model = config.get("model")
+            if isinstance(delegated_model, str) and delegated_model.strip() and delegated_model != "agy-default":
+                model = delegated_model
         effort = self.get_setting("effort", "low")
-        if not isinstance(model, str) or not model.strip() or model != model.strip():
+        if (
+            not isinstance(model, str)
+            or not model.strip()
+            or model != model.strip()
+            or any(ch.isspace() for ch in model)
+            or model == "agy-default"
+        ):
             raise DelegationRouteError("Set an explicit AGY model; automatic selection is disabled.")
         if effort != "low":
             raise DelegationRouteError("Only low effort is allowed in this test adapter.")
