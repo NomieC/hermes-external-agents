@@ -1,87 +1,80 @@
-# ADR 0001 — Deadline e supervisão de processos no Windows
+# ADR 0001 — Windows Deadline Supervision and Job Object Containment
 
-- **Status:** Decidido (Alternativa B aprovada e implementada em fonte local em 2026-12-07; aguardando revisão independente e demais critérios de liberação)
-- **Data:** 2026-12-07
-- **Escopo:** adaptação Windows de `hermes-external-agents`; não altera o Hermes core nem o CLI oficial `agy`.
-- **Decisores:** mantenedor do projeto e responsável pelo ambiente.
+- **Status:** Accepted (Alternative B approved and implemented in local source on 2026-12-07; awaiting Windows CI wiring and live AGY CLI verification on Windows)
+- **Date:** 2026-12-07
+- **Scope:** Windows runtime and storage adaptation for `hermes-external-agents`; does not modify Hermes core or the official `agy` CLI.
+- **Deciders:** Project maintainer and environment owner.
 
-## Contexto
+## Context
 
-O runner usa um Windows Job Object e um watchdog em thread Python. Em revisão independente com fixtures sintéticas, um callback nativo que mantém o GIL impediu a execução oportuna do watchdog: o processo filho realizou uma ação após o prazo interno. O prazo só começa depois de `resume()`, e falhas de terminação e callbacks bloqueados também afetam o encerramento. Portanto, o texto atual de **hard process deadline** não corresponde à garantia demonstrada.
+The initial Windows runner relied on a Windows Job Object paired with an in-process Python watchdog thread. Synthetic fixture testing demonstrated that a native callback holding the Python GIL can delay the in-process watchdog, allowing the child process to execute past the intended deadline. In addition, the deadline started only after `resume()`, and termination errors or blocked callbacks affected shutdown timing. Calling that guarantee a "hard process deadline" did not match observed behavior.
 
-O Job Object ajuda a encerrar processos associados, mas **não é sandbox**: processos iniciados por um serviço externo, como WMI, podem ficar fora dele. O runner opera com os privilégios do usuário. O modelo de ameaça não inclui defender o usuário de código malicioso com os mesmos privilégios como se houvesse isolamento de segurança.
+A Windows Job Object helps terminate associated processes, but it is **not a security sandbox**: processes spawned via external OS services (such as WMI) can sit outside the job, and the runner executes with the user's normal privileges. The threat model does not defend against malicious code running with the same user privileges.
 
-Além do deadline, a revisão reproduziu um caso em que bytes de stdout contendo um segundo `result` foram descartados durante limpeza e a execução retornou `SUCCESS`. Há corridas de cancelamento e limpeza. Esses problemas precisam de correção e revisão em qualquer alternativa; escolher um watchdog não os resolve automaticamente.
+Protocol and storage reviews also identified:
+- Trailing buffered stdout bytes containing a second `result` event could be discarded during cleanup while returning `SUCCESS`.
+- Cancellation and cleanup races around pipe closing and process reaping.
+- Windows `jobs.sqlite3` identity/symlink/hardlink hazards and transient `delete-pending` races on SQLite journal/WAL sidecars.
 
-## Objetivos e requisitos
+## Goals and requirements
 
-1. Especificar com precisão o instante de início, o significado e as limitações do deadline; não chamar de rígido o que não for demonstrado.
-2. Encerrar o job no prazo mesmo se um callback Python do processo principal mantiver o GIL, na medida das garantias efetivamente verificadas do Windows.
-3. Falhar fechado caso o supervisor não inicie, perca comunicação ou não consiga estabelecer o controle necessário; não permitir que o agente comece sem supervisão efetiva.
-4. Evitar `SUCCESS` com saída não validada, erros de leitura, excesso de saída, cancelamento ou prazo expirado.
-5. Manter privacidade do cache e das credenciais, sem extrair tokens nem alterar o runtime oficial do `agy`.
+1. Specify the exact deadline start instant, semantics, and boundaries without claiming real-time or kernel-hard guarantees that cannot be demonstrated.
+2. Terminate the Job Object on deadline even if a Python callback in the controller process holds the GIL, within observed Windows OS scheduling limits.
+3. Fail closed if the supervisor fails to start, loses communication, or cannot establish required Job Object limits; never let the target process resume without active supervision.
+4. Never return `SUCCESS` when stdout output is unvalidated, read errors occur, output caps are exceeded, cancellation happens, or the deadline expires.
+5. Preserve cache and credential privacy without extracting vendor tokens, altering `agy`, or relaxing Win32 ACL checks.
 
-Nenhuma solução em espaço de usuário garante execução em tempo real sob suspensão do sistema, falha do kernel, desligamento, exaustão de recursos ou impossibilidade de executar o supervisor. A precisão, a tolerância e o comportamento sob essas condições devem ser definidos e medidos, não presumidos.
+No userspace mechanism guarantees real-time termination across OS sleep/hibernation, kernel faults, power loss, resource exhaustion, or supervisor launch failure. Precision and failure behavior must be defined and tested rather than assumed.
 
-## Alternativas
+## Alternatives
 
-### A — Watchdog Python no processo atual, deadline de melhor esforço
+### A — In-process Python watchdog thread, best-effort deadline
 
-Manter a implementação em thread; corrigir os demais defeitos de protocolo, cleanup e cancelamento; retirar a alegação de prazo rígido e documentar os cenários em que ele pode ser ultrapassado.
+Keep the Python watchdog thread, fix protocol/cleanup/cancellation bugs, remove any "hard deadline" claim, and document GIL-related overshoot scenarios.
 
-- **Vantagens:** menor complexidade operacional; não cria processo auxiliar nem protocolo de comunicação.
-- **Desvantagens:** callback que prende o GIL ou impede o progresso do processo pode atrasar a terminação; não atende ao requisito 2. Não deve ser usado como fronteira de segurança.
-- **Custo/risco:** menor custo de implementação, mas risco residual explícito de execução além do prazo.
+- **Pros:** Lower operational complexity; no auxiliary process or IPC handshake.
+- **Cons:** A GIL-holding or blocked controller callback delays termination; fails requirement 2.
+- **Cost/risk:** Lower implementation cost, explicit residual risk of post-deadline execution.
 
-### B — Supervisor externo com controle do Job Object
+### B — External supervisor process owning Job Object termination
 
-Investigar um processo supervisor independente do processo Python que chama os callbacks. Ele deve possuir controle verificável do Job Object, acompanhar um relógio monotônico e solicitar encerramento no prazo. O protocolo de inicialização deve provar que o supervisor está pronto **antes** de liberar o processo suspenso. Definir quem cria e possui o job, como os handles são duplicados e fechados, como são propagados cancelamento, falha e saída, e o que acontece se supervisor ou controlador morrerem. Não assumir que um handle herdado ou duplicado produz as propriedades desejadas sem testes.
+Run an independent supervisor process outside the controller Python interpreter and outside the target Job Object. The supervisor verifies Job Object limits, records a monotonic start timestamp before signaling readiness, and calls `TerminateJobObject` on deadline, cancellation, or controller exit. The target starts suspended inside the Job Object and resumes only after the supervisor confirms readiness.
 
-- **Vantagens:** o watchdog não depende do GIL do controlador; permite testar separadamente falhas do controlador e callbacks bloqueados.
-- **Desvantagens:** mais processos, handles e estados; falhas e corridas no handshake e na posse de handles podem criar órfãos ou impedir `KILL_ON_JOB_CLOSE`; depuração e distribuição ficam mais complexas.
-- **Custo/risco:** implementação e revisão maiores; requer protótipo e teste de crash em cada janela crítica. Ainda não é garantia de tempo real nem sandbox.
+- **Pros:** Watchdog clock and termination do not depend on the controller's GIL; controller crashes and blocked callbacks can be tested independently.
+- **Cons:** Additional process, Win32 handles, and handshake states; bugs in handle inheritance, duplication, or teardown can leak handles or break `KILL_ON_JOB_CLOSE`.
+- **Cost/risk:** Higher implementation and test surface; still not a real-time guarantee or OS sandbox.
 
-### C — Mecanismo nativo de temporização/limite do Windows
+### C — Native Windows timer / Job limit mechanism
 
-Investigar um mecanismo nativo que acione o encerramento sem depender do GIL do controlador, com API e ABI documentadas e ciclo de vida controlado. A viabilidade de usar timer, callback nativo ou limite de job para **tempo decorrido**, e de terminar o job corretamente nesse contexto, não foi demonstrada. Não presumir que limite de CPU equivale a deadline de relógio, nem chamar diretamente uma função Win32 com assinatura incompatível.
+Use a native Windows timer, wait callback, or Job limit for elapsed wall-clock time without a dedicated supervisor process.
 
-- **Vantagens:** pode evitar um processo supervisor dedicado, se houver mecanismo adequado e comprovado.
-- **Desvantagens:** integração Win32/ABI delicada; é fácil reintroduzir dependência do GIL via callback Python ou criar corrida de handles; investigação adicional pode concluir que não atende aos requisitos.
-- **Custo/risco:** desconhecido até protótipo e revisão de API; não recomendado como solução por suposição.
+- **Pros:** Avoids spawning an auxiliary supervisor process.
+- **Cons:** Delicate Win32/ABI surface; CPU-time job limits are not wall-clock deadlines, and Python callbacks reintroduce GIL dependence.
+- **Cost/risk:** Unverified feasibility; rejected in favor of prototyping and validating Alternative B.
 
-## Recomendação proposta
+## Acceptance criteria before release
 
-**Investigar a alternativa B por meio de protótipo isolado**, antes de decidir pela implementação definitiva. Ela separa o relógio de supervisão do GIL do controlador, mas sua viabilidade e garantias permanecem não verificadas. Comparar com C somente após identificar uma API documentada adequada. Se o custo de B não for aceitável, escolher A explicitamente, remover toda alegação de deadline rígido e aceitar seu risco residual; isso não equivale a satisfazer o requisito 2.
+- Document deadline start instant and observed tolerance; test the window between process creation and supervision handoff.
+- Windows synthetic tests cover GIL-holding native callbacks, blocked event callbacks, pre-resume and supervisor startup failures, cancellation, timeout, output caps, supervisor death, controller crash, nested Job Objects, and handle-count bounds.
+- Protocol tests cover undrained buffered stdout (`PeekNamedPipe`), duplicate `result` events, stdout read errors, and post-deadline results; none may return `SUCCESS`.
+- SQLite pinning, hardlink/reparse-point rejection, protected DACLs, and transient `delete-pending` handling are verified without weakening ACL checks.
+- Independent review approves design and tests; residual limits are documented, the Windows suite passes, and CI integration is handled separately.
+- Any live `agy` CLI probe uses an isolated profile, explicit model, `effort: low`, and `mode: plan`, and is not represented as a sandbox proof or security certification.
 
-Esta recomendação **não autoriza implementação**, instalação em perfis de uso real, alteração de dependências ou mudança no core. A decisão será registrada após aprovação e depois de examinar resultados do protótipo.
+## Decision
 
-## Critérios de aceitação antes de liberar
+**Alternative B approved** after isolated Windows prototype validation, SQLite pinning/ACL hardening, and follow-up review fixes.
 
-- O instante de início do deadline e a tolerância observada estão documentados; o intervalo entre início do processo e início da supervisão é testado.
-- Testes sintéticos no Windows cobrem callback que mantém o GIL, callback bloqueado, inicialização malsucedida, cancelamento, timeout, saída excessiva, morte do controlador e do supervisor, além de cleanup e vazamento de handles. Repetições e limites de tempo são registrados.
-- Testes de protocolo cobrem stdout ainda não consumido, `result` duplicado, erro de leitura e resultado após prazo; nenhum desses casos retorna sucesso indevido.
-- As corridas da base SQLite e a disponibilidade com journal `delete-pending` são avaliadas separadamente; não relaxar verificações de ACL para contornar falhas.
-- Uma revisão independente aprova o desenho e os testes; limitações residuais são documentadas. A suíte completa é executada no Windows e os testes Windows passam a ser executáveis em CI, mediante autorização separada para alterar CI.
-- Teste real do CLI, se autorizado, usa perfil isolado, modelo explícito, `effort: low`, modo `plan` e não implica aprovação de segurança nem prova de sandbox.
+### Implemented in repository source
 
-## Consequências imediatas
+- **`hea_runtime/supervisor.py`**: Launches an external `python -S -E` supervisor outside the target Job Object, validates `KILL_ON_JOB_CLOSE` (and absence of breakaway flags) and finite positive `timeout_seconds`, sets `armed_at = time.monotonic()` before emitting `ready`, and waits on `[cancel_event, stop_event, controller]` via `WaitForMultipleObjects`, calling `TerminateJobObject` on timeout, cancellation, or controller death.
+- **`hea_runtime/runner.py`**: Creates the suspended leader atomically inside the Job Object via `CreateProcessW` (`CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT` with `PROC_THREAD_ATTRIBUTE_JOB_LIST` and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, mutable `create_unicode_buffer`, and full pre-handoff unwind on failure). Releases `_lock` during handshake, bounds the controller deadline via `min(armed_at, time.monotonic()) + timeout_seconds`, snapshots/clears handles under `_lock` before closing the supervisor, ensures single-release reader teardown, drains buffered stdout via `PeekNamedPipe` through `_stream_lines`, and checks `conversation_id` consistency in `_result`.
+- **`hea_runtime/client.py`**: Opens/pins the cache directory and `jobs.sqlite3` via `CreateFileW` (`OPEN_ALWAYS`, `_FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS`, no `FILE_SHARE_DELETE`), verifies Process `TokenOwner`, rejects reparse points, directories, and `nNumberOfLinks != 1` before applying owner-only protected DACLs, verifies schema read-only via `sqlite_master` when existing, and retries transient `delete-pending` sidecar races within `_SQLITE_DELETE_PENDING_BUDGET` (`2.0` s) without relaxing ACL verification.
+- **`backend.py`, `scripts/build_plugins.py`, and `plugins/`**: Aligns executable resolution in `backend.py` with `_resolve_windows_executable` (`~` expansion, native `.exe` only, no CWD lookup) and rebuilds `plugins/` cleanly with UTF-8 / LF output.
+- **`tests/test_windows_runner.py`, `tests/test_client.py`, `tests/test_backend.py`, `tests/test_packaging.py`, `tests/test_runner.py`**: Covers GIL-holding `ctypes.PYFUNCTYPE` callbacks, pre/post-resume failures, supervisor/controller crashes, nested Job Objects, `PeekNamedPipe` draining and mismatch/overflow handling, handle-leak bounds, file pinning/hardlink checks without DACL mutation, transient vs persistent `delete-pending` within `2.0` s, and byte-for-byte `plugins/` parity.
 
-- O trabalho local permanece sem commit e sem instalação em perfis de uso real até autorização explícita.
-- O prazo existente no caminho Windows passou a usar supervisor externo (`supervisor.py`) e criação atômica em Job Object; limitação residual de escalonamento SO e caminhos POSIX permanecem documentados.
-- O risco de identidade/corridas SQLite (`jobs.sqlite3` + sidecars `delete-pending`) foi endereçado no caminho Windows sem relaxar ACLs.
+### Residual limits and pending gates
 
-## Decisão
-
-**Aprovada a Alternativa B** pelo responsável em 2026-12-07 após validação de protótipo isolado em Windows, seguida da correção SQLite (`ok` em 2026-12-07) e correções da revisão `assayer` (Gemini 4 Neon) executadas via `smith` (Gemini 4 Hydrogen).
-
-### Implementado em fonte local (`E:\Projetos\hermes-external-agents-windows`)
-- **`hea_runtime/supervisor.py`**: processo supervisor externo (`python -S -E`), fora do Job Object do alvo, valida flags (`KILL_ON_JOB_CLOSE`, sem breakaway) e finitude de `timeout_seconds` (`math.isfinite`, `> 0`), arma `armed_at = time.monotonic()` antes de emitir `ready`, e monitora `[cancel_event, stop_event, controller]` via `WaitForMultipleObjects`, encerrando o job por `TerminateJobObject`.
-- **`hea_runtime/runner.py`**: criação atômica do líder suspenso dentro do Job Object via `CreateProcessW` (`CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT`, `PROC_THREAD_ATTRIBUTE_JOB_LIST`, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, buffer mutável `create_unicode_buffer`, unwind completo em falha pré-handoff); liberação de `_lock` durante handshake (`armed_at` limita o deadline do controlador via `min(armed_at, time.monotonic()) + timeout_seconds`); snapshot/limpeza de handles sob `_lock` antes de `_close_windows_supervisor`; liberação única de leitores; drenagem `PeekNamedPipe` em stdout enviada por `_stream_lines` com validação de `conversation_id` em `_result`.
-- **`hea_runtime/client.py`**: criação/pinning atômico de `jobs.sqlite3` via `CreateFileW` (`OPEN_ALWAYS`, `_FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS`, `_FILE_SHARE_READ_WRITE`, sem `FILE_SHARE_DELETE`) verificando reparse point, diretório e `nNumberOfLinks == 1` antes de `_secure_windows_path`; verificação read-only de `sqlite_master` em `_ensure_schema`; retry limitado com deadline compartilhado (`_SQLITE_DELETE_PENDING_BUDGET = 2.0` s) contra caminho resolvido e erros transitórios de `sqlite3.connect` / `_run_db`.
-- **`backend.py`, `scripts/build_plugins.py` e `plugins/`**: resolução de executável em `backend.py` alinhada a `_resolve_windows_executable` (`~`, `.exe`, sem lookup em CWD); rebuild limpo de `plugins/` com `shutil.copyfile` e `utf-8`/`\n`, sem `__pycache__`.
-- **`tests/test_windows_runner.py`, `tests/test_client.py`, `tests/test_backend.py`, `tests/test_packaging.py`, `tests/test_runner.py`**: cobertura para callback nativo `ctypes.PYFUNCTYPE` prendendo o GIL (`timeout=1.2` s, `Sleep(2500)` ms), falha pré/pós-resume, morte de supervisor/controlador, Job aninhado, drenagem `PeekNamedPipe` + overflow/mismatches, contagem de handles (`3` repetições x 4 fluxos = 12 execuções, delta `<= 2`), pinning/hardlink sem mutação de DACL, `delete-pending` transitório vs persistente dentro do orçamento de `2.0` s, paridade byte-a-byte de `plugins/`.
-
-### Evidências verificadas e pendências
-- Rebuild (`scripts/build_plugins.py`) e suíte completa no Windows (`HEA_STRESS_SECONDS=5`, `PYTHONPATH` do runtime Hermes): `[stress] 10 iterations, 10 jobs, 10 rollbacks, 205 writer commits`, `Ran 158 tests in 144.287s`, `OK (skipped=23)` (23 skips = `RunnerTests` POSIX, cobertos por `WindowsRunnerTests`).
-- `hermes plugins validate --json` em `plugins/external-agents` e `plugins/external-agents-agy`: ambos `ok: true`, `warnings: []`.
-- **Pendências antes de liberar uso rotineiro:** eventual auditoria `sentinel` se solicitada, teste real isolado do CLI `agy` (se autorizado), adaptação/execução em CI e commit/instalação em perfil.
+- Real-time OS scheduling, system sleep/hibernation, and OS-level filesystem/process sandboxing remain outside userspace guarantees.
+- Windows tests do not yet run in GitHub Actions (`.github/workflows/ci.yml` runs Ubuntu and macOS fixture jobs only).
+- Live end-to-end `agy` CLI execution on Windows has not been executed yet.
