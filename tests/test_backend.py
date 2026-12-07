@@ -89,6 +89,31 @@ class BackendTests(unittest.TestCase):
             with self.assertRaises(DelegationRouteError):
                 provider.route_task({"goal": "Task"}, {})
 
+    def test_task_may_pick_the_vendor_model_within_the_owner_list(self):
+        spec = importlib.util.spec_from_file_location("hea_backend_model_test", ROOT / "backend.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        from agent.delegation_provider import DelegationRouteError
+        with tempfile.TemporaryDirectory() as workspace:
+            def backend(**extra):
+                settings = {"workspace": workspace, "allow_external_tools": True,
+                            "executable": sys.executable, **extra}
+                return module.ExternalAgentsBackend(lambda key, default=None: settings.get(key, default))
+            provider = backend(models="model-one-high,model-two-low")
+            self.assertEqual(provider.task_parameters({})["agy_model"]["enum"],
+                             ["model-one-high", "model-two-low"])
+            self.assertNotIn("enum", backend().task_parameters({})["agy_model"])
+            route = provider.route_task({"goal": "Pick", "agy_model": "model-two-low"}, {})
+            self.assertEqual(route["model"], "model-two-low")
+            self.assertEqual(provider.route_task({"goal": "Default"}, {})["model"], "agy-default")
+            with self.assertRaisesRegex(DelegationRouteError, "allowed list"):
+                provider.route_task({"goal": "Bad", "agy_model": "model-three-max"}, {})
+            with self.assertRaisesRegex(DelegationRouteError, "must be a string"):
+                provider.route_task({"goal": "Bad", "agy_model": 7}, {})
+            self.assertEqual(backend().route_task({"goal": "Any", "agy_model": "vendor-x"}, {})["model"],
+                             "vendor-x")
+
 
 if __name__ == "__main__":
     unittest.main()

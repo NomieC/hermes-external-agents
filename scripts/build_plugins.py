@@ -39,6 +39,10 @@ config_schema:
     type: bool
     default: false
     description: "Explicit consent: AGY uses its own tools and vendor authentication, outside Hermes tool filtering."
+  models:
+    type: str
+    default: ""
+    description: "Comma-separated AGY model slugs a task may pick (see `agy models`). Empty = any slug; set it to offer an enum."
 """
 PROVIDER_MANIFEST = """name: external-agents-agy
 version: 0.2.0
