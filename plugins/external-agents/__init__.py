@@ -37,6 +37,24 @@ class ExternalAgentsBackend(DelegationProvider):
         return ("External Agents uses AGY's own tools and permissions, not Hermes toolset filtering. "
                 "Text-only tasks; no live steering or resume. A failed job is never automatically replayed.")
 
+    def _allowed_models(self):
+        """Slugs the owner allows per task: settings 'models' (list or comma string). Empty = any slug."""
+        raw = self.get_setting("models", None)
+        if isinstance(raw, (list, tuple)):
+            return tuple(m.strip() for m in raw if isinstance(m, str) and m.strip())
+        if isinstance(raw, str) and raw.strip():
+            return tuple(m.strip() for m in raw.split(",") if m.strip())
+        return ()
+
+    def task_parameters(self, config):
+        schema: dict[str, object] = {"type": "string",
+                  "description": "AGY model slug with its effort level, as listed by `agy models`. "
+                                 "Omit for the AGY default."}
+        allowed = self._allowed_models()
+        if allowed:
+            schema["enum"] = list(allowed)
+        return {"agy_model": schema}
+
     def route_task(self, task, config):
         if self.get_terminal_backend() != "local":
             raise DelegationRouteError("External Agents requires an explicit local terminal policy; remote/container policies are unsupported.")
@@ -50,6 +68,13 @@ class ExternalAgentsBackend(DelegationProvider):
         executable = self.get_setting("executable", "agy")
         if not isinstance(executable, str) or not shutil.which(executable):
             raise DelegationRouteError("Install AGY and set its executable in External Agents settings.")
+        model = task.get("agy_model") or ""
+        if not isinstance(model, str):
+            raise DelegationRouteError("agy_model must be a string.")
+        allowed = self._allowed_models()
+        if model and allowed and model not in allowed:
+            raise DelegationRouteError(
+                f"agy_model {model!r} is not in the allowed list ({', '.join(allowed)}).")
         mode = self.get_setting("mode", "plan")
         timeout = self.get_setting("timeout_seconds", 180)
         cap = self.get_setting("max_output_bytes", 4_000_000)
@@ -61,7 +86,7 @@ class ExternalAgentsBackend(DelegationProvider):
             raise DelegationRouteError("Set max_output_bytes between 1024 and 16000000.")
         settings = dict(executable=executable, mode=mode, timeout_seconds=timeout,
                         max_output_bytes=cap, allow_external_tools=True)
-        return {"provider": "external-agents-agy", "model": "agy-default", "fallback_providers": [],
+        return {"provider": "external-agents-agy", "model": model or "agy-default", "fallback_providers": [],
                 "label": "AGY external worker", "api_mode": "chat_completions",
                 "request_overrides": {"extra_body": {"hea_job": secrets.token_hex(16),
                     "hea_workspace": str(Path(workspace).expanduser().resolve()), "hea_settings": settings}}}

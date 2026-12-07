@@ -69,6 +69,15 @@ Then configure **Settings → Plugins → External Agents**:
 4. **timeout_seconds**: default 180; slower tool tasks may need 240 or more.
 5. **max_output_bytes**: combined stdout/stderr cap, default 4,000,000.
 6. **allow_external_tools**: enable only after accepting AGY's separate tool and permission boundary.
+7. **models**: optional comma-separated AGY model slugs; when set, `delegate_task` accepts `agy_model` limited to that list. Leave empty to expose the parameter without a list, where AGY validates the slug it receives.
+
+A task may then pick the vendor model and its reasoning effort per call, because AGY carries the effort in the slug (`agy models` lists them, for example `gemini-4-neon-xhigh`):
+
+```
+delegate_task(tasks=[{"goal": "Review the diff", "agy_model": "gemini-4-neon-xhigh"}])
+```
+
+The slug reaches AGY as `--model`; omit it and the job runs on the account's default model. An unknown or disallowed slug is refused before the process starts.
 
 The custom provider client requires **in-process** plugin loading. If the profile uses `plugins.isolation: host`, do not weaken that policy silently: this version cannot run under that policy. For a profile where you explicitly accept trusted in-process plugins, set `hermes config set plugins.isolation in_process`.
 
