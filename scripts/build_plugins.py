@@ -27,10 +27,18 @@ config_schema:
     type: str
     default: plan
     description: "plan or accept-edits. AGY owns tool permissions; Hermes restrictions do not carry over."
+  model:
+    type: str
+    default: ""
+    description: "Required explicit AGY model; no automatic model fallback."
+  effort:
+    type: str
+    default: low
+    description: "Test adapter permits low effort only."
   timeout_seconds:
     type: int
     default: 180
-    description: "Hard process deadline, 1 to 3600 seconds."
+    description: "Monotonic execution deadline, 1 to 3600 seconds (external supervisor on Windows; subject to OS limits)."
   max_output_bytes:
     type: int
     default: 4000000
@@ -85,22 +93,27 @@ def build(output):
     output = Path(output).resolve()
     for name in ("external-agents", "external-agents-agy"):
         target = output / name
+        if target.exists():
+            shutil.rmtree(target)
         target.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / "LICENSE", target / "LICENSE")
-        (target / "README.md").write_text(PACKAGE_README.format(name=name))
+        (target / "README.md").write_text(PACKAGE_README.format(name=name), encoding="utf-8", newline="\n")
     backend, provider = output / "external-agents", output / "external-agents-agy"
-    (backend / "plugin.yaml").write_text(BACKEND_MANIFEST)
-    (backend / "__init__.py").write_text((ROOT / "backend.py").read_text())
-    (provider / "plugin.yaml").write_text(PROVIDER_MANIFEST)
-    (provider / "provider_profile.py").write_text((ROOT / "provider_profile.py").read_text())
+    (backend / "plugin.yaml").write_text(BACKEND_MANIFEST, encoding="utf-8", newline="\n")
+    shutil.copyfile(ROOT / "backend.py", backend / "__init__.py")
+    (provider / "plugin.yaml").write_text(PROVIDER_MANIFEST, encoding="utf-8", newline="\n")
+    shutil.copyfile(ROOT / "provider_profile.py", provider / "provider_profile.py")
     (provider / "__init__.py").write_text(
         '"""Discovered through the documented model-provider lifecycle."""\n'
         'from providers import register_provider\n'
-        'from .provider_profile import AGYProfile\n\nregister_provider(AGYProfile())\n')
+        'from .provider_profile import AGYProfile\n\nregister_provider(AGYProfile())\n',
+        encoding="utf-8",
+        newline="\n",
+    )
     runtime = provider / "hea_runtime"
     runtime.mkdir(exist_ok=True)
-    (runtime / "__init__.py").write_text('"""AGY transport implementation."""\n')
-    for name in ("client.py", "runner.py"):
+    (runtime / "__init__.py").write_text('"""AGY transport implementation."""\n', encoding="utf-8", newline="\n")
+    for name in ("client.py", "runner.py", "supervisor.py"):
         shutil.copyfile(ROOT / "hea_runtime" / name, runtime / name)
     print(f"Built backend and model-provider registrations in {output}")
 

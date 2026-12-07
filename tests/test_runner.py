@@ -15,6 +15,15 @@ SUCCESS = "print(json.dumps({'event':'result','result':{'status':'SUCCESS','resp
 
 
 class RunnerTests(unittest.TestCase):
+    """Supervisor contract. Platform subclasses override make_runner and the
+    tests whose fixtures are inherently platform specific (fork, shebangs)."""
+
+    platform = "posix"
+
+    def setUp(self):
+        if (os.name == "nt") != (self.platform == "nt"):
+            self.skipTest(f"{self.platform} supervisor fixtures do not run on this platform")
+
     def make_runner(self, root, body, **config):
         command = root / "agy-fixture"
         command.write_text("#!/usr/bin/env python3\nimport json, os, signal, sys, time\n" + body)
@@ -37,7 +46,7 @@ class RunnerTests(unittest.TestCase):
             runner = self.make_runner(root, body, model="model-x")
             result = runner.run("hello")
             self.assertEqual(result, RunResult(response="ok", status="SUCCESS", returncode=0))
-            self.assertEqual(json.loads(args_file.read_text()), ["--print", "hello", "--output-format", "stream-json", "--mode", "plan", "--sandbox", "--print-timeout", "180s", "--model", "model-x"])
+            self.assertEqual(json.loads(args_file.read_text()), ["--print", "hello", "--output-format", "stream-json", "--mode", "plan", "--sandbox", "--print-timeout", "180s", "--model", "model-x", "--effort", "low"])
             self.assertEqual(runner.launch_count, 1)
 
     def test_empty_schema_uses_prompt_contract_not_unsupported_vendor_flag(self):
@@ -190,12 +199,14 @@ class RunnerTests(unittest.TestCase):
             deadline = time.monotonic() + 2
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
+            self.assertTrue(marker.exists(), "fixture did not signal readiness before cancel")
             started = time.monotonic()
             runner.cancel()
             thread.join(2)
             self.assertFalse(thread.is_alive(), "cancelled run did not return promptly")
             self.assertLess(time.monotonic() - started, 2)
             self.assertTrue(errors and isinstance(errors[0], AGYError))
+            self.assertEqual(errors[0].code, "cancelled")
 
     @staticmethod
     def _run_capture(runner, errors):

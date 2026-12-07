@@ -7,6 +7,35 @@ import shutil
 from agent.delegation_provider import DelegationProvider, DelegationRouteError
 
 
+def _resolve_windows_executable(command):
+    """Resolve AGY to a native .exe without cwd or relative PATH lookup."""
+    command = os.path.expanduser(command)
+    if os.path.dirname(command) or os.path.splitdrive(command)[0]:
+        bases = [command]
+    else:
+        bases = []
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            entry = entry.strip().strip('"')
+            if entry and os.path.isabs(entry):
+                bases.append(os.path.join(entry, command))
+    for base in bases:
+        candidate = base if os.path.splitext(base)[1].lower() == ".exe" else base + ".exe"
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    return None
+
+
+def _resolve_executable(command):
+    if not isinstance(command, str) or not command.strip():
+        return None
+    if os.name == "nt":
+        return _resolve_windows_executable(command)
+    resolved = shutil.which(os.path.expanduser(command))
+    if resolved is None or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
+        return None
+    return os.path.abspath(resolved)
+
+
 class ExternalAgentsBackend(DelegationProvider):
     @property
     def name(self):
@@ -47,19 +76,25 @@ class ExternalAgentsBackend(DelegationProvider):
         workspace = self.get_setting("workspace", "")
         if not isinstance(workspace, str) or not workspace or not Path(workspace).expanduser().is_dir():
             raise DelegationRouteError("Set an existing, explicit workspace in External Agents plugin settings.")
-        executable = self.get_setting("executable", "agy")
-        if not isinstance(executable, str) or not shutil.which(executable):
+        executable = _resolve_executable(self.get_setting("executable", "agy"))
+        if executable is None:
             raise DelegationRouteError("Install AGY and set its executable in External Agents settings.")
         mode = self.get_setting("mode", "plan")
         timeout = self.get_setting("timeout_seconds", 180)
         cap = self.get_setting("max_output_bytes", 4_000_000)
+        model = self.get_setting("model", "")
+        effort = self.get_setting("effort", "low")
+        if not isinstance(model, str) or not model.strip() or model != model.strip():
+            raise DelegationRouteError("Set an explicit AGY model; automatic selection is disabled.")
+        if effort != "low":
+            raise DelegationRouteError("Only low effort is allowed in this test adapter.")
         if mode not in ("plan", "accept-edits"):
             raise DelegationRouteError("Use plan or accept-edits mode.")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 3600:
             raise DelegationRouteError("Set timeout_seconds between 1 and 3600.")
         if isinstance(cap, bool) or not isinstance(cap, int) or not 1024 <= cap <= 16_000_000:
             raise DelegationRouteError("Set max_output_bytes between 1024 and 16000000.")
-        settings = dict(executable=executable, mode=mode, timeout_seconds=timeout,
+        settings = dict(executable=executable, mode=mode, model=model, effort=effort, timeout_seconds=timeout,
                         max_output_bytes=cap, allow_external_tools=True)
         return {"provider": "external-agents-agy", "model": "agy-default", "fallback_providers": [],
                 "label": "AGY external worker", "api_mode": "chat_completions",

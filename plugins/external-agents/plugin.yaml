@@ -21,10 +21,18 @@ config_schema:
     type: str
     default: plan
     description: "plan or accept-edits. AGY owns tool permissions; Hermes restrictions do not carry over."
+  model:
+    type: str
+    default: ""
+    description: "Required explicit AGY model; no automatic model fallback."
+  effort:
+    type: str
+    default: low
+    description: "Test adapter permits low effort only."
   timeout_seconds:
     type: int
     default: 180
-    description: "Hard process deadline, 1 to 3600 seconds."
+    description: "Monotonic execution deadline, 1 to 3600 seconds (external supervisor on Windows; subject to OS limits)."
   max_output_bytes:
     type: int
     default: 4000000
