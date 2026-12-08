@@ -122,6 +122,10 @@ class ExternalAgentsBackend(DelegationProvider):
         if not isinstance(workspace, str) or not workspace or not Path(workspace).expanduser().is_dir():
             raise DelegationRouteError("Set an existing, explicit workspace in External Agents plugin settings.")
         add_dirs = _normalize_add_dirs(self.get_setting("add_dirs", ""))
+        raw_project = self.get_setting("project", "")
+        if not isinstance(raw_project, str) or any(ch in raw_project for ch in ("\r", "\n", "\x00")):
+            raise DelegationRouteError("Set project to a valid AGY project ID or name.")
+        project = raw_project.strip()
         executable = _resolve_executable(self.get_setting("executable", "agy"))
         if executable is None:
             raise DelegationRouteError("Install AGY and set its executable in External Agents settings.")
@@ -183,7 +187,7 @@ class ExternalAgentsBackend(DelegationProvider):
         if isinstance(retention_days, bool) or not isinstance(retention_days, int) or not 0 <= retention_days <= 3650:
             raise DelegationRouteError("Set retention_days between 0 and 3650.")
         settings = dict(executable=executable, mode=mode, model=model, effort=effort,
-                        effort_explicit=effort_explicit, add_dirs=list(add_dirs),
+                        effort_explicit=effort_explicit, add_dirs=list(add_dirs), project=project,
                         timeout_seconds=timeout, idle_timeout_seconds=idle_timeout,
                         max_prompt_bytes=max_prompt_bytes, max_output_bytes=cap,
                         retention_days=retention_days, allow_external_tools=True)

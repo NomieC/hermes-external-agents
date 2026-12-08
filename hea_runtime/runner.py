@@ -33,6 +33,7 @@ class RunnerConfig:
     model: str = ""
     effort: str = "low"
     add_dirs: tuple[str, ...] = ()
+    project: str = ""
     json_schema: Optional[dict] = None
     event_callback: Optional[Callable[[dict], None]] = None
 
@@ -638,6 +639,10 @@ class AGYRunner:
                 raise AGYError("Additional directory must be an existing directory")
             resolved_add_dirs.append(str(extra_path.resolve()))
         self._add_dirs = tuple(resolved_add_dirs)
+        raw_project = getattr(config, "project", "") or ""
+        if not isinstance(raw_project, str) or any(ch in raw_project for ch in ("\r", "\n", "\x00")):
+            raise AGYError("Invalid AGY project")
+        self._project = raw_project.strip()
         if os.name == "nt":
             resolved = _resolve_windows_executable(config.command)
             if resolved is None:
@@ -700,6 +705,8 @@ class AGYRunner:
                 f"{self.config.timeout_seconds:g}s"]
         for extra_dir in self._add_dirs:
             argv.extend(["--add-dir", extra_dir])
+        if self._project:
+            argv.extend(["--project", self._project])
         if self.config.model:
             argv.extend(["--model", self.config.model])
         if self.config.effort not in ("low", "medium", "high", "xhigh", "max"):

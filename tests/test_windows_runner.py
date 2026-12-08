@@ -1236,6 +1236,24 @@ class WindowsJobTests(unittest.TestCase):
         finally:
             job.close()
 
+    def test_project_forwarding_and_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch.object(runner_module, "_resolve_windows_executable", return_value="C:\\fake\\agy.exe"):
+                with self.assertRaisesRegex(AGYError, "project"):
+                    AGYRunner(RunnerConfig(command="agy", workspace=temp, project="bad\nproj"))
+                runner = AGYRunner(RunnerConfig(command="agy", workspace=temp, project="  my-project  "))
+                captured = {}
+
+                def fake_run_windows(argv, env, started):
+                    captured["argv"] = argv
+                    return runner_module.RunResult(response="ok", status="SUCCESS", returncode=0)
+
+                with mock.patch.object(runner, "_run_windows", side_effect=fake_run_windows):
+                    result = runner.run("hello")
+                self.assertEqual(result.status, "SUCCESS")
+                idx = captured["argv"].index("--project")
+                self.assertEqual(captured["argv"][idx + 1], "my-project")
+
 
 if __name__ == "__main__":
     unittest.main()

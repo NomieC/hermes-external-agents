@@ -23,6 +23,10 @@ config_schema:
     type: str
     default: ""
     description: "Optional extra existing directories passed to AGY via --add-dir (semicolon or newline separated)."
+  project:
+    type: str
+    default: ""
+    description: "Optional AGY project ID or name passed via --project."
   executable:
     type: str
     default: agy

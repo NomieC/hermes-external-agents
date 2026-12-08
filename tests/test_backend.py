@@ -387,6 +387,31 @@ class BackendTests(unittest.TestCase):
                 settings["effort"] = "max"
                 backend.route_task({"goal": "test"}, {})
 
+    def test_routes_optional_project_and_rejects_invalid_project(self):
+        spec = importlib.util.spec_from_file_location("hea_backend_project_test", ROOT / "backend.py")
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        from agent.delegation_provider import DelegationRouteError
+        with tempfile.TemporaryDirectory() as workspace:
+            settings = {
+                "workspace": workspace,
+                "allow_external_tools": True,
+                "executable": sys.executable,
+                "model": "gemini-4-neon",
+                "project": "  my-project  ",
+            }
+            backend = module.ExternalAgentsBackend(
+                lambda key, default=None: settings.get(key, default),
+                get_terminal_backend=lambda: "local",
+            )
+            routed = backend.route_task({"goal": "test"}, {})
+            self.assertEqual(routed["request_overrides"]["extra_body"]["hea_settings"]["project"], "my-project")
+            for bad_project in (True, "bad\nproject"):
+                settings["project"] = bad_project
+                with self.assertRaisesRegex(DelegationRouteError, "project"):
+                    backend.route_task({"goal": "test"}, {})
+
 
 if __name__ == "__main__":
     unittest.main()

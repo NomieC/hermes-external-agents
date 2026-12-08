@@ -797,6 +797,7 @@ class AGYClient:
                 effort = reasoning_effort
         config = SimpleNamespace(command=settings.get("executable", "agy"), workspace=workspace,
                                  add_dirs=tuple(settings.get("add_dirs") or ()),
+                                 project=settings.get("project", ""),
                                  mode=settings.get("mode", "plan"),
                                  timeout_seconds=settings.get("timeout_seconds", 600),
                                  idle_timeout_seconds=settings.get("idle_timeout_seconds", 0),
