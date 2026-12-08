@@ -19,6 +19,14 @@ config_schema:
     type: str
     default: ""
     description: "Explicit existing working directory. This is not a security sandbox."
+  add_dirs:
+    type: str
+    default: ""
+    description: "Optional extra existing directories passed to AGY via --add-dir (semicolon or newline separated)."
+  project:
+    type: str
+    default: ""
+    description: "Optional AGY project ID or name passed via --project."
   executable:
     type: str
     default: agy
@@ -27,14 +35,34 @@ config_schema:
     type: str
     default: plan
     description: "plan or accept-edits. AGY owns tool permissions; Hermes restrictions do not carry over."
+  model:
+    type: str
+    default: ""
+    description: "Required explicit AGY model; no automatic model fallback."
+  effort:
+    type: str
+    default: medium
+    description: "AGY reasoning effort: low, medium, high, xhigh or max."
   timeout_seconds:
     type: int
-    default: 180
-    description: "Hard process deadline, 1 to 3600 seconds."
+    default: 600
+    description: "Monotonic execution deadline, 1 to 3600 seconds (external supervisor on Windows; subject to OS limits)."
+  idle_timeout_seconds:
+    type: int
+    default: 0
+    description: "Optional stream inactivity timeout in seconds (0 to 3600; 0 disables)."
+  max_prompt_bytes:
+    type: int
+    default: 24576
+    description: "Maximum UTF-8 prompt size in bytes passed to AGY (1024 to 1000000)."
   max_output_bytes:
     type: int
-    default: 4000000
+    default: 1000000
     description: "Combined stdout/stderr cap, 1024 to 16000000 bytes."
+  retention_days:
+    type: int
+    default: 14
+    description: "Days to retain finished jobs in jobs.sqlite3 (0 to 3650; 0 disables pruning)."
   allow_external_tools:
     type: bool
     default: false
@@ -85,22 +113,27 @@ def build(output):
     output = Path(output).resolve()
     for name in ("external-agents", "external-agents-agy"):
         target = output / name
+        if target.exists():
+            shutil.rmtree(target)
         target.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / "LICENSE", target / "LICENSE")
-        (target / "README.md").write_text(PACKAGE_README.format(name=name))
+        (target / "README.md").write_text(PACKAGE_README.format(name=name), encoding="utf-8", newline="\n")
     backend, provider = output / "external-agents", output / "external-agents-agy"
-    (backend / "plugin.yaml").write_text(BACKEND_MANIFEST)
-    (backend / "__init__.py").write_text((ROOT / "backend.py").read_text())
-    (provider / "plugin.yaml").write_text(PROVIDER_MANIFEST)
-    (provider / "provider_profile.py").write_text((ROOT / "provider_profile.py").read_text())
+    (backend / "plugin.yaml").write_text(BACKEND_MANIFEST, encoding="utf-8", newline="\n")
+    shutil.copyfile(ROOT / "backend.py", backend / "__init__.py")
+    (provider / "plugin.yaml").write_text(PROVIDER_MANIFEST, encoding="utf-8", newline="\n")
+    shutil.copyfile(ROOT / "provider_profile.py", provider / "provider_profile.py")
     (provider / "__init__.py").write_text(
         '"""Discovered through the documented model-provider lifecycle."""\n'
         'from providers import register_provider\n'
-        'from .provider_profile import AGYProfile\n\nregister_provider(AGYProfile())\n')
+        'from .provider_profile import AGYProfile\n\nregister_provider(AGYProfile())\n',
+        encoding="utf-8",
+        newline="\n",
+    )
     runtime = provider / "hea_runtime"
     runtime.mkdir(exist_ok=True)
-    (runtime / "__init__.py").write_text('"""AGY transport implementation."""\n')
-    for name in ("client.py", "runner.py"):
+    (runtime / "__init__.py").write_text('"""AGY transport implementation."""\n', encoding="utf-8", newline="\n")
+    for name in ("client.py", "runner.py", "supervisor.py"):
         shutil.copyfile(ROOT / "hea_runtime" / name, runtime / name)
     print(f"Built backend and model-provider registrations in {output}")
 

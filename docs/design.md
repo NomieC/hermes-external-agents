@@ -1,4 +1,4 @@
-# Hybrid integration design
+# Hybrid Integration Design
 
 ## Approved architecture
 
@@ -8,53 +8,48 @@ Parent Hermes -> ordinary delegate_task -> native Hermes child AIAgent
               <- one terminal text result <- native delegation completion
 ```
 
-This milestone explicitly accepts the Hermes child wrapper. It does not replace the core executor, intercept tool execution middleware, override native tools, or bridge vendor tool calls back into Hermes.
+This project uses the native Hermes child wrapper rather than replacing Hermes's core executor, intercepting tool-execution middleware, overriding native tools, or translating vendor tool calls back into Hermes.
 
-## Public extension doors
+## Public extension surface
 
-- Register an External Agents `DelegationProvider` so the existing Subagents picker lists it.
-- Route to a registered `ProviderProfile` with `auth_type=external_process` and a custom `create_client`.
-- Use the provider's public request hooks to carry stable task/session identity to its OpenAI-shaped facade.
-- Expose configuration through the plugin manifest's schema under Settings > Plugins.
-- Keep integration/contract research under `research/`, separate from production runtime code.
+- `backend.py` (`external-agents`): registers an `ExternalAgentsBackend` (`DelegationProvider`) so the Subagents picker lists it and `hermes external-agents status` works read-only.
+- `provider_profile.py` (`external-agents-agy`): registers `AGYProfile` (`ProviderProfile` with `auth_type="external_process"` and custom `create_client`), forwarding task/session identity via `build_extra_body`.
+- Plugin configuration uses `plugin.yaml` `config_schema` under **Settings -> Plugins -> External Agents** (built by `scripts/build_plugins.py`).
+- Host/vendor characterization probes remain isolated in `research/`, separate from production runtime code.
 
-## Initial capability boundary
+## Capability and trust boundaries
 
-One adapter: AGY's actual `stream-json` print protocol, not ACP. Initial verified platform target is macOS/POSIX; other platforms remain unsupported until tested. Modes are `plan` and explicit `accept-edits`; no dangerous permission bypass or automatic permission mode. Streaming, resume, interactive approvals, reliable steering, and per-tool vendor progress are not initial acceptance claims. A native Hermes stop must cancel the subprocess; host UI features do not imply vendor capability parity.
+- Single adapter: AGY's `stream-json` print protocol, not ACP.
+- Platform verification status:
+  - **macOS arm64:** live-verified with AGY `1.5.2` (historical `1.4.6`) for foreground reads and bounded coding.
+  - **Windows:** external deadline supervisor, atomic Job Object containment, native `.exe` resolution, and Win32 SQLite pinning/DACLs implemented and verified with offline/stress fixtures; live AGY CLI runs on Windows not yet executed.
+  - **Linux:** POSIX process-group runner tested via fixtures; not live vendor-tested.
+- Modes: `plan` and `accept-edits` only (`effort` supports `low`, `medium`, `high`, `xhigh`, `max`; default `medium`). No permission bypass or interactive approval relay.
+- Whole-task delegation (anti-proxy contract): `external-agents-agy` is not a direct primary-chat provider (`supports_streaming=False`, `auth_type="external_process"`). `AGYClient` refuses requests without a trusted delegation `hea_job` token and child session so AGY always runs its own agent loop for the delegated task rather than acting as a raw model proxy.
+- Explicit consent (`allow_external_tools: true`) and local terminal policy (`terminal.backend: local`, `plugins.isolation: in_process`) are mandatory and fail closed.
+- `workspace` is a working directory, not an OS sandbox. Hermes tool allowlists do not restrict AGY's internal loop. Vendor login stays managed by AGY; this adapter never inspects or copies vendor token stores.
 
-External execution is an explicit trust boundary. Hermes tool allowlists do not constrain AGY's internal tools. A workspace is a launch directory, not a security sandbox. The runner requests `--sandbox`, but enforcement must not be claimed without a separate containment test. Require explicit acceptance of this boundary before launching; refuse remote/container terminal policies rather than executing on the local host by surprise. Vendor authentication uses supported cached CLI login only; never inspect token stores.
+## Replay safety and diagnostics
 
-## Replay safety
+Each routed task generates a plugin-owned job token bound to the child session and profile home, claimed durably in `jobs.sqlite3` before spawning an external process.
+- Completed jobs return cached text on host retries (including schema-repair turns) without relaunching AGY.
+- Failed, timed-out, cancelled, truncated, or interrupted jobs remain terminal so mutating work is never automatically replayed.
+- Concurrency: `AGYClient` enforces an in-process single-flight lock (`blocking=False`) per data directory; parallel requests fail immediately with a busy error rather than queuing.
+- `job_details` stores bounded, sanitized metadata (`workspace`, `executable`, stream-validated `conversation_id`, terminal error code, duration, allowlisted event metadata) readable only by the owning child session via `hermes external-agents status`.
+- JSON schema handling forwards root `type: object` schemas via `--json-schema` (requiring AGY's internal `finish` tool to remain permitted); `{}` and non-object schemas fall back to JSON-only prompt instructions + host validation.
+- Unknown vendor token/cost placeholders in Hermes results represent unknown billing, not zero cost.
 
-Generate a plugin-owned job token once when routing each task. Bind it to the child session and active profile home. Claim the token durably before starting an external process. A cached result may be returned on a host retry, but a started, interrupted, failed or unrecognized task is never automatically relaunched. Schema correction must not repeat filesystem mutations. Store only bounded private job records in plugin-owned data, never in the public repository. Unknown token usage/cost is unknown, not zero vendor billing.
+## Process supervision and storage hardening
 
-## Output and diagnostics
+- **POSIX (`hea_runtime/runner.py`):** launches `argv` without a shell, minimal env allowlist, bounded stdout/stderr, monotonic wall-clock timeout, sticky cancellation, and bounded `TERM`/`KILL` cleanup against the owned process group before reaping.
+- **Windows (`hea_runtime/runner.py`, `hea_runtime/supervisor.py`):** launches the target suspended via `CreateProcessW` (`CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT`) with `PROC_THREAD_ATTRIBUTE_JOB_LIST` and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (no breakaway, `KILL_ON_JOB_CLOSE` enforced). An external `python -S -E` supervisor outside the target Job Object validates Job flags, arms `armed_at = time.monotonic()` before emitting `ready`, and terminates the Job via `TerminateJobObject` on timeout, cancellation, or controller death. Trailing buffered stdout bytes are drained via `PeekNamedPipe` through `_stream_lines` with `conversation_id` consistency checks.
+- **Storage hardening (`hea_runtime/client.py`):** POSIX applies owner-only `0700`/`0600` modes; Windows verifies process `TokenOwner`, opens/pins the cache directory and `jobs.sqlite3` via `CreateFileW` (`OPEN_ALWAYS`, reparse-point & backup-semantics flags, no `FILE_SHARE_DELETE`), rejects reparse points/directories/multi-link files (`nNumberOfLinks != 1`) before setting owner-only protected DACLs, and retries transient `delete-pending` sidecar races within a `2.0` s budget (`_SQLITE_DELETE_PENDING_BUDGET`) without relaxing ACL checks.
 
-The text facade extracts Hermes's public system-text JSON contract, including `{}`, or an explicit standard `response_format`. It includes the schema in the first prompt and forwards object-root schemas to AGY's `--json-schema`; the vendor rejects empty and non-object schemas at argument validation, so those keep their original prompt/host-validation semantics. Host schema correction reads the completed cache, never reruns the vendor. AGY's object-schema path requires its internal `finish` tool; a no-file/no-shell prompt can allow that finalization tool without permitting unrelated actions. A blanket no-tools prompt caused a bounded timeout in an earlier probe; the finish-permitted runner and AIAgent checks succeeded.
+## Module layout
 
-An additive `job_details` table leaves the original `jobs` fence untouched. New rows correlate the job token and owner child session with the selected workspace/executable, stream-validated UUID, terminal error code, elapsed duration and allowlisted event metadata. Progress excludes text, tool arguments, file contents, usage and arbitrary strings. `job_status(token, session)` and the public `hermes external-agents status` command return metadata only. Existing jobs remain readable and non-replayable without inventing historical correlation.
-
-Exact conversation resume commands are quoted display strings, never executed by the adapter. They are vendor history/resume hints, not live attach, reconnect, cancellation rollback, or new Hermes lifecycle parity claims. Provider classification is nonretryable, nonfallback and nonrotating; timeout has its own reason rather than HTTP-format failure. The unmodified host still adds generic rejection guidance around the safe diagnostic detail.
-
-## Supervision
-
-Launch argv without a shell and pass a minimal environment. Bound stdout/stderr and wall-clock time. Success requires exit code zero plus exactly one terminal SUCCESS record with a valid response. Cancellation is sticky and safe during process startup. The request thread owns pipe cleanup and reaping; cancellation signals only the owned process group.
-
-## Surgical file plan
-
-- NEW: `hea_runtime/runner.py`, bounded AGY subprocess and NDJSON validation.
-- NEW: `hea_runtime/client.py`, OpenAI-shaped facade, durable replay fence and cancellation.
-- NEW: plugin entry point, manifest and provider/delegation contracts after packaging verification.
-- NEW: unit, fixture-subprocess and isolated host integration tests.
-- MODIFY: README, PRD and compatibility report to distinguish historical direct-executor blocker from approved hybrid progress.
-- UNCHANGED during local stabilization: Hermes core, installed plugin copies, live default profile configuration and all unrelated profiles. Historical owner-authorized installation and backend selection are separate from these source-only changes.
-
-## Acceptance sequence
-
-1. Observe RED then GREEN for each runtime slice.
-2. Discover and validate the plugin in a disposable Hermes home.
-3. Run an actual parent model-issued delegate_task through an unmodified host.
-4. Independently check a real AGY-created tiny artifact and verify one process launch.
-5. Exercise missing command, unsuccessful result, timeout, cancellation, replay and parallel ownership.
-6. Verify the registered backend appears through the same routing endpoint the Subagents page reads.
-7. Keep live profile activation separate from isolated testing. Do not claim install/activation, release or catalog admission without exact evidence.
+- `backend.py`: delegation provider, settings/policy validation, Windows `.exe` routing, `external-agents status` CLI.
+- `provider_profile.py`: `AGYProfile` registration, terminal error classification, `UnavailableClient` fail-closed wrapper.
+- `hea_runtime/client.py`: OpenAI-shaped facade, SQLite replay fence & diagnostics, POSIX/Win32 cache hardening.
+- `hea_runtime/runner.py`: bounded AGY subprocess execution, NDJSON stream parser, POSIX process-group and Windows Job Object runners.
+- `hea_runtime/supervisor.py`: standalone Windows deadline supervisor.
+- `scripts/build_plugins.py`: generates committed packages under `plugins/external-agents` and `plugins/external-agents-agy`.

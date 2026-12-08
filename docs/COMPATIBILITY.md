@@ -1,6 +1,12 @@
-# Compatibility gate report
+# Compatibility Gate Report
 
-## Current verdict: approved hybrid works
+## Platform summary
+
+- **macOS arm64 (AGY `1.5.2`, historical `1.4.6`):** live end-to-end verified for foreground file reads and bounded coding through a native Hermes child wrapper and AGY's own agent loop.
+- **Windows:** external deadline supervisor (`hea_runtime/supervisor.py`), atomic `CreateProcessW` Job Object launch (`hea_runtime/runner.py`), native `.exe`-only routing (`backend.py`), and Win32 `CreateFileW` pinning, protected DACLs, and bounded `delete-pending` retry (`hea_runtime/client.py`) are implemented and verified with offline/stress fixtures ([ADR 0001](adr/0001-deadline-supervisor-windows.md)). **Live end-to-end AGY CLI runs on Windows have not been executed yet**, and `.github/workflows/ci.yml` does not yet run Windows jobs.
+- **Linux:** POSIX process-group fixture tests pass in CI; not live vendor-tested.
+
+## Current verdict: approved hybrid works (macOS live-verified; Windows offline-verified)
 
 **An actual model-issued foreground `delegate_task` has completed through a native Hermes child wrapper and AGY's own agent loop.** The child returned the exact unknown file contents; its native delegation result reported `completed`, provider `external-agents-agy`, one child API call and `schema_valid=true`. The first accepted run took about 189 seconds in the external child. A repeat from a fresh disposable home, using the production executable directly and the hardened supervisor, passed in 36.323 seconds with exactly one completed job record. The parent's final paraphrase was not used as the acceptance oracle.
 
@@ -74,7 +80,17 @@ Isolated host startup still emitted the bundled dashboard-auth configuration war
 
 This is an integration-contract finding, not a claim of an OS sandbox escape or a Hermes security vulnerability. Hermes explicitly treats installed plugins as trusted code with full agent privileges. See [the host security policy](https://github.com/NousResearch/hermes-agent/blob/088f657ecf77674c7b8e2ededf4e3576d82e042c/SECURITY.md#25-plugin-trust-model).
 
-## Audited environment
+## Windows supervision and storage status
+
+On Windows (`os.name == "nt"`), the adapter uses:
+- An external `python -S -E` deadline supervisor (`hea_runtime/supervisor.py`) outside the target Job Object so GIL-holding controller callbacks do not delay `TerminateJobObject`.
+- Atomic suspended launch (`CreateProcessW` with `CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT`, `PROC_THREAD_ATTRIBUTE_JOB_LIST`, and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), `KILL_ON_JOB_CLOSE` enforcement, and `PeekNamedPipe` stdout draining with `conversation_id` consistency validation.
+- Native `.exe`-only resolution in `backend.py` and `hea_runtime/runner.py` (refusing `.cmd`/`.bat`/`.ps1` shims, relative `PATH` entries, and CWD resolution).
+- Win32 `CreateFileW` pinning on the cache directory and `jobs.sqlite3`, Process `TokenOwner` checks, reparse-point/directory/hardlink (`nNumberOfLinks == 1`) rejection, owner-only protected DACLs, and a bounded `2.0` s retry window for transient `delete-pending` sidecar races.
+
+Verified offline via `tests/test_windows_runner.py`, `tests/test_client.py` (`WindowsPrivacyTests` + `HEA_STRESS_SECONDS` churn stress), `tests/test_backend.py`, and `tests/test_packaging.py` (using distlib's native `t64.exe` test launcher rather than a live AGY binary). Real AGY CLI probes on Windows, Windows CI execution, OS containment, and native UI stop parity remain unverified.
+
+## Audited environment (macOS live baseline)
 
 | Component | Observed value |
 | --- | --- |
@@ -197,3 +213,11 @@ The owner approved native Hermes child wrapping. The plugin therefore uses publi
 Schema correction must not relaunch AGY. A completed job returns cached text; if that text fails a schema, the failure is returned instead of repeating mutations. The launch fence is scoped to a routed job token and child session, not a global deduplication service. Separate delegations are separate jobs.
 
 Hermes reports vendor cost as unknown in the live result even though its token and USD placeholders are zero. Those placeholders must not be interpreted as actual AGY usage accounting. Historical release checks did not verify live cancellation. Current development additionally verifies an early AGY timeout and cancel-after-init with reaping and no replay, not cancellation during writes or native UI fan-out. Detached completion, native interactive approvals and OS containment remain unverified. The configured workspace is not confinement, and process-group supervision cannot contain a process that intentionally detaches.
+
+## AGY CLI diagnostics and environment notes
+
+- **Vendor logs:** AGY writes CLI logs under `~/.gemini/antigravity-cli/log/cli-*.log` (inspect locally when diagnosing vendor-side failures; raw vendor logs stay private and are not surfaced in `AGYError`).
+- **Non-interactive version check:** Use `agy --version` rather than `agy version` (the subcommand is interactive and can fail without a TTY).
+- **Persistent CLI settings & workspace identity:** `~/.gemini/antigravity-cli/settings.json` holds `enableTerminalSandbox`, `trustedWorkspaces`, `allowNonWorkspaceAccess`, and `permissions.allow`; project workspace identity can also depend on `.antigravitycli`.
+- **WSL auth:** On WSL, AGY token storage is file-based rather than OS-keyring backed.
+- **Extra context roots:** Optional `add_dirs` plugin setting forwards existing directories via repeatable `--add-dir` (`agy.exe --help` lists `--add-dir`, `--log-file`, `--effort`, and `--mode`).

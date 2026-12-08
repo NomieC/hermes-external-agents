@@ -15,6 +15,15 @@ SUCCESS = "print(json.dumps({'event':'result','result':{'status':'SUCCESS','resp
 
 
 class RunnerTests(unittest.TestCase):
+    """Supervisor contract. Platform subclasses override make_runner and the
+    tests whose fixtures are inherently platform specific (fork, shebangs)."""
+
+    platform = "posix"
+
+    def setUp(self):
+        if (os.name == "nt") != (self.platform == "nt"):
+            self.skipTest(f"{self.platform} supervisor fixtures do not run on this platform")
+
     def make_runner(self, root, body, **config):
         command = root / "agy-fixture"
         command.write_text("#!/usr/bin/env python3\nimport json, os, signal, sys, time\n" + body)
@@ -37,8 +46,55 @@ class RunnerTests(unittest.TestCase):
             runner = self.make_runner(root, body, model="model-x")
             result = runner.run("hello")
             self.assertEqual(result, RunResult(response="ok", status="SUCCESS", returncode=0))
-            self.assertEqual(json.loads(args_file.read_text()), ["--print", "hello", "--output-format", "stream-json", "--mode", "plan", "--sandbox", "--print-timeout", "180s", "--model", "model-x"])
+            self.assertEqual(json.loads(args_file.read_text()), ["--print", "hello", "--output-format", "stream-json", "--mode", "plan", "--sandbox", "--print-timeout", "600s", "--model", "model-x", "--effort", "low"])
             self.assertEqual(runner.launch_count, 1)
+
+    def test_effort_forwarding_and_invalid_effort_rejected(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            root = Path(temp)
+            args_file = root / "args.json"
+            body = (f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+                    "print(json.dumps({'event':'init'}), flush=True)\n" + SUCCESS)
+            runner = self.make_runner(root, body, model="model-x", effort="high")
+            result = runner.run("hello")
+            self.assertEqual(result, RunResult(response="ok", status="SUCCESS", returncode=0))
+            argv = json.loads(args_file.read_text())
+            self.assertEqual(argv[argv.index("--effort") + 1], "high")
+            for bad_effort in ("invalid", True):
+                with self.subTest(bad_effort=bad_effort):
+                    bad_runner = self.make_runner(root, SUCCESS, effort=bad_effort)
+                    with self.assertRaisesRegex(AGYError, "Invalid AGY effort level"):
+                        bad_runner.run("hello")
+
+    def test_add_dirs_forwarding_and_validation(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            root = Path(temp)
+            extra_a = root / "extra_a"
+            extra_b = root / "extra_b"
+            extra_a.mkdir()
+            extra_b.mkdir()
+            args_file = root / "args.json"
+            body = (f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+                    "print(json.dumps({'event':'init'}), flush=True)\n" + SUCCESS)
+            runner = self.make_runner(root, body, model="model-x", add_dirs=(str(extra_a), str(extra_b)))
+            result = runner.run("hello")
+            self.assertEqual(result, RunResult(response="ok", status="SUCCESS", returncode=0))
+            argv = json.loads(args_file.read_text())
+            add_dir_values = [argv[i + 1] for i, token in enumerate(argv) if token == "--add-dir"]
+            self.assertEqual(add_dir_values, [str(extra_a.resolve()), str(extra_b.resolve())])
+            for bad_add_dirs in (str(extra_a), (str(root / "missing"),), ("",)):
+                with self.subTest(bad_add_dirs=bad_add_dirs):
+                    with self.assertRaisesRegex(AGYError, "Additional director"):
+                        self.make_runner(root, SUCCESS, add_dirs=bad_add_dirs)
+
+    def test_idle_timeout_fails_when_stream_goes_silent(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            root = Path(temp)
+            body = "print(json.dumps({'event':'init'}), flush=True)\ntime.sleep(5)\n" + SUCCESS
+            runner = self.make_runner(root, body, timeout_seconds=10, idle_timeout_seconds=0.25)
+            with self.assertRaisesRegex(AGYError, "inactivity") as caught:
+                runner.run("hello")
+            self.assertEqual(caught.exception.code, "timeout")
 
     def test_empty_schema_uses_prompt_contract_not_unsupported_vendor_flag(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -190,12 +246,14 @@ class RunnerTests(unittest.TestCase):
             deadline = time.monotonic() + 2
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
+            self.assertTrue(marker.exists(), "fixture did not signal readiness before cancel")
             started = time.monotonic()
             runner.cancel()
             thread.join(2)
             self.assertFalse(thread.is_alive(), "cancelled run did not return promptly")
             self.assertLess(time.monotonic() - started, 2)
             self.assertTrue(errors and isinstance(errors[0], AGYError))
+            self.assertEqual(errors[0].code, "cancelled")
 
     @staticmethod
     def _run_capture(runner, errors):
