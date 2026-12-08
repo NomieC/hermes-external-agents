@@ -527,11 +527,33 @@ class AGYClient:
         if tables < 2:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS jobs (token TEXT PRIMARY KEY, session TEXT NOT NULL, "
-                       "state TEXT NOT NULL, response TEXT)")
+                       "state TEXT NOT NULL, response TEXT, created_at REAL)")
             db.execute("CREATE TABLE IF NOT EXISTS job_details (token TEXT PRIMARY KEY, "
                        "workspace TEXT, executable TEXT, conversation_id TEXT, error_code TEXT, "
                        "error_message TEXT, duration_seconds REAL, progress TEXT)")
             db.commit()
+            return
+        columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "created_at" not in columns:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("ALTER TABLE jobs ADD COLUMN created_at REAL")
+            db.execute("UPDATE jobs SET created_at=? WHERE created_at IS NULL", (time.time(),))
+            db.commit()
+
+    @staticmethod
+    def _prune_expired(db, retention_days):
+        if isinstance(retention_days, bool) or not isinstance(retention_days, (int, float)) or retention_days <= 0:
+            return
+        cutoff = time.time() - (float(retention_days) * 86400.0)
+        db.execute(
+            "DELETE FROM job_details WHERE token IN "
+            "(SELECT token FROM jobs WHERE state != 'started' AND created_at IS NOT NULL AND created_at < ?)",
+            (cutoff,),
+        )
+        db.execute(
+            "DELETE FROM jobs WHERE state != 'started' AND created_at IS NOT NULL AND created_at < ?",
+            (cutoff,),
+        )
 
     @staticmethod
     def _is_transient_sqlite_error(exc, path):
@@ -741,8 +763,14 @@ class AGYClient:
             raise ClientError("Missing child session identity.")
         schema = self._output_schema(messages, kwargs.get("response_format"))
         prompt = self._prompt(messages, workspace, schema)
+        max_prompt_bytes = settings.get("max_prompt_bytes", 24576)
+        if isinstance(max_prompt_bytes, bool) or not isinstance(max_prompt_bytes, int) or max_prompt_bytes <= 0:
+            raise ClientError("Invalid max_prompt_bytes setting.")
+        if len(prompt.encode("utf-8")) > max_prompt_bytes:
+            raise ClientError(f"External-agent prompt exceeds {max_prompt_bytes} bytes; reduce context before delegating.")
         def _claim(db):
             db.execute("BEGIN IMMEDIATE")
+            self._prune_expired(db, settings.get("retention_days", 14))
             row = db.execute("SELECT session,state,response FROM jobs WHERE token=?", (token,)).fetchone()
             if row:
                 if row[0] != session:
@@ -753,7 +781,8 @@ class AGYClient:
                 if details and details[1]:
                     raise ClientError(details[1], details[0] or "execution_failed")
                 raise ClientError("External-agent job already started or failed; automatic replay is refused.")
-            db.execute("INSERT INTO jobs(token,session,state) VALUES(?,?,'started')", (token, session))
+            db.execute("INSERT INTO jobs(token,session,state,created_at) VALUES(?,?,'started',?)",
+                       (token, session, time.time()))
             db.execute("INSERT INTO job_details(token,workspace,executable) VALUES(?,?,?)",
                        (token, workspace, settings.get("executable", "agy")))
             return None
@@ -767,9 +796,11 @@ class AGYClient:
             if reasoning_effort is not None:
                 effort = reasoning_effort
         config = SimpleNamespace(command=settings.get("executable", "agy"), workspace=workspace,
+                                 add_dirs=tuple(settings.get("add_dirs") or ()),
                                  mode=settings.get("mode", "plan"),
-                                 timeout_seconds=settings.get("timeout_seconds", 180),
-                                 max_output_bytes=settings.get("max_output_bytes", 4_000_000),
+                                 timeout_seconds=settings.get("timeout_seconds", 600),
+                                 idle_timeout_seconds=settings.get("idle_timeout_seconds", 0),
+                                 max_output_bytes=settings.get("max_output_bytes", 1_000_000),
                                  model=settings.get("model", "" if model == "agy-default" else model),
                                  effort=effort, json_schema=schema,
                                  event_callback=lambda event: self._progress(token, session, event))
@@ -787,17 +818,30 @@ class AGYClient:
             if (result.status != "SUCCESS" or result.returncode != 0 or
                     not isinstance(result.response, str) or not result.response.strip()):
                 raise ClientError("External agent did not return a successful terminal result.")
+            response_text = result.response
+            max_response_bytes = settings.get(
+                "max_response_bytes",
+                min(int(settings.get("max_output_bytes", 1_000_000)), 200_000),
+            )
+            if isinstance(max_response_bytes, int) and max_response_bytes > 0:
+                encoded = response_text.encode("utf-8")
+                if len(encoded) > max_response_bytes:
+                    if schema is not None:
+                        raise ClientError("AGY output exceeded its limit.", "output_limit")
+                    notice = "\n\n[truncated: output exceeded limit]"
+                    budget = max(0, max_response_bytes - len(notice.encode("utf-8")))
+                    response_text = encoded[:budget].decode("utf-8", errors="ignore").rstrip() + notice
             duration = time.monotonic() - started
 
             def _complete(db):  # one transaction: success, response and duration or nothing
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("UPDATE jobs SET state='completed', response=? WHERE token=? AND state='started'",
-                              (result.response, token)).rowcount != 1:
+                              (response_text, token)).rowcount != 1:
                     raise ClientError("External-agent job state changed during execution; refusing to record it.")
                 db.execute("UPDATE job_details SET duration_seconds=? WHERE token=?", (duration, token))
 
             self._run_db(_complete)
-            return self._completion(result.response, model)
+            return self._completion(response_text, model)
         except Exception as error:
             from .runner import AGYError
             code = error.code if isinstance(error, (ClientError, AGYError)) else "execution_failed"

@@ -46,7 +46,7 @@ class RunnerTests(unittest.TestCase):
             runner = self.make_runner(root, body, model="model-x")
             result = runner.run("hello")
             self.assertEqual(result, RunResult(response="ok", status="SUCCESS", returncode=0))
-            self.assertEqual(json.loads(args_file.read_text()), ["--print", "hello", "--output-format", "stream-json", "--mode", "plan", "--sandbox", "--print-timeout", "180s", "--model", "model-x", "--effort", "low"])
+            self.assertEqual(json.loads(args_file.read_text()), ["--print", "hello", "--output-format", "stream-json", "--mode", "plan", "--sandbox", "--print-timeout", "600s", "--model", "model-x", "--effort", "low"])
             self.assertEqual(runner.launch_count, 1)
 
     def test_effort_forwarding_and_invalid_effort_rejected(self):
@@ -65,6 +65,36 @@ class RunnerTests(unittest.TestCase):
                     bad_runner = self.make_runner(root, SUCCESS, effort=bad_effort)
                     with self.assertRaisesRegex(AGYError, "Invalid AGY effort level"):
                         bad_runner.run("hello")
+
+    def test_add_dirs_forwarding_and_validation(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            root = Path(temp)
+            extra_a = root / "extra_a"
+            extra_b = root / "extra_b"
+            extra_a.mkdir()
+            extra_b.mkdir()
+            args_file = root / "args.json"
+            body = (f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+                    "print(json.dumps({'event':'init'}), flush=True)\n" + SUCCESS)
+            runner = self.make_runner(root, body, model="model-x", add_dirs=(str(extra_a), str(extra_b)))
+            result = runner.run("hello")
+            self.assertEqual(result, RunResult(response="ok", status="SUCCESS", returncode=0))
+            argv = json.loads(args_file.read_text())
+            add_dir_values = [argv[i + 1] for i, token in enumerate(argv) if token == "--add-dir"]
+            self.assertEqual(add_dir_values, [str(extra_a.resolve()), str(extra_b.resolve())])
+            for bad_add_dirs in (str(extra_a), (str(root / "missing"),), ("",)):
+                with self.subTest(bad_add_dirs=bad_add_dirs):
+                    with self.assertRaisesRegex(AGYError, "Additional director"):
+                        self.make_runner(root, SUCCESS, add_dirs=bad_add_dirs)
+
+    def test_idle_timeout_fails_when_stream_goes_silent(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            root = Path(temp)
+            body = "print(json.dumps({'event':'init'}), flush=True)\ntime.sleep(5)\n" + SUCCESS
+            runner = self.make_runner(root, body, timeout_seconds=10, idle_timeout_seconds=0.25)
+            with self.assertRaisesRegex(AGYError, "inactivity") as caught:
+                runner.run("hello")
+            self.assertEqual(caught.exception.code, "timeout")
 
     def test_empty_schema_uses_prompt_contract_not_unsupported_vendor_flag(self):
         with tempfile.TemporaryDirectory() as temp:

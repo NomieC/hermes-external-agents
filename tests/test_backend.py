@@ -88,6 +88,24 @@ class BackendTests(unittest.TestCase):
                     with self.assertRaises(DelegationRouteError):
                         provider.route_task({"goal": "test"}, {})
                     settings[key] = saved
+            with tempfile.TemporaryDirectory() as extra_a, tempfile.TemporaryDirectory() as extra_b:
+                settings["add_dirs"] = f"{extra_a}; {extra_a}\n{extra_b}"
+                route = provider.route_task({"goal": "test"}, {})
+                self.assertEqual(
+                    route["request_overrides"]["extra_body"]["hea_settings"]["add_dirs"],
+                    [str(Path(extra_a).resolve()), str(Path(extra_b).resolve())],
+                )
+            settings["add_dirs"] = str(Path(workspace) / "missing-dir")
+            with self.assertRaises(DelegationRouteError):
+                provider.route_task({"goal": "test"}, {})
+            settings["add_dirs"] = ""
+            default_route = provider.route_task({"goal": "test"}, {})
+            default_routed = default_route["request_overrides"]["extra_body"]["hea_settings"]
+            self.assertEqual(default_routed["timeout_seconds"], 600)
+            self.assertEqual(default_routed["max_output_bytes"], 1_000_000)
+            self.assertEqual(default_routed["retention_days"], 14)
+            self.assertEqual(default_routed["max_prompt_bytes"], 24576)
+            self.assertEqual(default_routed["idle_timeout_seconds"], 0)
 
     def test_registered_route_is_an_explicit_nonfallback_agy_job(self):
         spec = importlib.util.spec_from_file_location("hea_backend_test", ROOT / "backend.py")
@@ -325,6 +343,49 @@ class BackendTests(unittest.TestCase):
                 with self.subTest(bad_cfg=bad_cfg):
                     with self.assertRaises(DelegationRouteError):
                         provider.route_task({"goal": "test"}, bad_cfg)
+
+    def test_rejects_unsupported_effort_for_known_model(self):
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("hea_backend_effort_model_test", ROOT / "backend.py")
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        provider_spec = importlib.util.spec_from_file_location(
+            "hea_provider_profile_effort_test", ROOT / "provider_profile.py"
+        )
+        assert provider_spec and provider_spec.loader
+        provider_mod = importlib.util.module_from_spec(provider_spec)
+        provider_spec.loader.exec_module(provider_mod)
+        profile = provider_mod.AGYProfile()
+        from agent.delegation_provider import DelegationRouteError
+        with tempfile.TemporaryDirectory() as workspace:
+            settings = {
+                "workspace": workspace,
+                "allow_external_tools": True,
+                "executable": sys.executable,
+                "model": "gemini-4-carbon",
+                "effort": "xhigh",
+            }
+            backend = module.ExternalAgentsBackend(
+                lambda key, default=None: settings.get(key, default),
+                get_terminal_backend=lambda: "local",
+            )
+            with patch("providers.get_provider_profile", return_value=profile):
+                with self.assertRaisesRegex(DelegationRouteError, "supports reasoning efforts"):
+                    backend.route_task({"goal": "test"}, {})
+                settings["effort"] = "high"
+                routed = backend.route_task({"goal": "test"}, {})
+                self.assertEqual(routed["request_overrides"]["extra_body"]["hea_settings"]["effort"], "high")
+                settings["model"] = "gemini-pro-orchestrator-neon"
+                backend.route_task({"goal": "test"}, {})
+                with self.assertRaisesRegex(DelegationRouteError, "does not accept reasoning effort"):
+                    backend.route_task(
+                        {"goal": "test"},
+                        {"provider": "external-agents-agy", "model": "gemini-pro-orchestrator-neon", "reasoning_effort": "high"},
+                    )
+                settings["model"] = "custom-model"
+                settings["effort"] = "max"
+                backend.route_task({"goal": "test"}, {})
 
 
 if __name__ == "__main__":

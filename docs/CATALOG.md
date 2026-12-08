@@ -26,7 +26,7 @@ This repository delivers two self-contained Hermes registrations:
 - Launches the separately installed official AGY CLI via argument array. No vendor binary or self-updater is bundled.
 - AGY executes its own autonomous loop, tools, commands, and network calls allowed by its policy. Hermes tool filters do not constrain AGY tools.
 - The CLI loads its own global instructions, supported cached login, and files outside the workspace. This adapter never reads, refreshes, copies, or exposes token stores; `HOME`/`USERPROFILE` is retained for vendor runtime behavior.
-- **Credential-policy review is unresolved.** Upstream rule 11 requires credentials through Hermes routes and forbids reading another tool's login. The adapter never reads AGY's login, but external-process execution lets AGY use its own supported login. Maintainers must evaluate whether this satisfies the policy.
+- **Credential-policy review is unresolved.** Upstream rule 11 requires credentials through Hermes routes and forbids reading another tool's login. The adapter never reads AGY's login, but external-process execution lets AGY use its own supported login. Maintainers must evaluate whether this satisfies the policy. Per the [Antigravity FAQ](https://antigravity.google/docs/faq/) (checked `2026-12-07`; not legal advice), invoking unmodified `agy` as a headless tool/subagent is permitted, whereas raw model proxying and account sharing/pooling are prohibited.
 - **Approval-boundary review is unresolved.** Execution requires explicit `allow_external_tools: true` consent; AGY permissions stay separate with no bypass flags, and headless approvals cannot be forwarded to Hermes.
 - Requires trusted `plugins.isolation: in_process` and `terminal.backend: local`. Remote/container terminal backends and `plugins.isolation: host` are unsupported.
 - Prompts are visible in CLI arguments. Profile-local `jobs.sqlite3` records store cached answers and bounded diagnostics under owner-only permissions (POSIX `0700`/`0600` modes; Windows protected DACLs with `CreateFileW` pinning), not encryption.
@@ -48,6 +48,7 @@ This repository delivers two self-contained Hermes registrations:
 
 4. Exercise `hermes plugins install` against that SHA in a disposable home for both registrations and verify manifest parity.
 5. Submit an owner-authorized PR to `NousResearch/hermes-agent` only after resolving the paired-registration and policy questions above.
+6. Before each release, re-check the [Antigravity FAQ](https://antigravity.google/docs/faq/) to confirm headless subagent rules remain unchanged and update the verification date.
 
 ## Draft entry shape (non-authoritative)
 

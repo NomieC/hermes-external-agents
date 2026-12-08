@@ -132,6 +132,7 @@ On Windows (`os.name == "nt"`), the adapter avoids `CREATE_NEW_PROCESS_GROUP` / 
 - **No automatic replay:** completed jobs return cached text (including for host schema-repair retries); failed, timed-out, cancelled, or truncated jobs remain terminal so mutating tasks are not re-executed.
 - **JSON schema behavior:** root `type: object` schemas pass via `--json-schema` (which requires AGY's internal `finish` tool to remain permitted); `{}` or non-object schemas fall back to JSON-only prompt instructions + host validation.
 - **Visible CLI args & local cache:** prompts passed on CLI arguments can appear to local process inspection while AGY runs. Results are stored unencrypted (owner-restricted permissions only) at `$HERMES_HOME/plugin-data/external-agents-agy/jobs.sqlite3`. Protect that directory as sensitive task output.
+- **Headless compliance & single-user boundary:** per the [Antigravity FAQ](https://antigravity.google/docs/faq/) (checked `2026-12-07`; not legal advice), running `agy` unmodified as a headless tool/subagent is permitted, while using AGY as a raw model proxy or sharing/pooling accounts is not. Do not share a Hermes profile or AGY login cache across multiple users.
 
 See [Compatibility](docs/COMPATIBILITY.md), [Design](docs/design.md), [Requirements](docs/PRD.md), [Security](SECURITY.md), and [ADR 0001](docs/adr/0001-deadline-supervisor-windows.md).
 

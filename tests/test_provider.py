@@ -146,6 +146,29 @@ class ProviderTests(unittest.TestCase):
                 self.assertIsNone(profile.fetch_models())
                 run_mock.assert_not_called()
 
+    def test_direct_primary_chat_is_refused_without_delegation_token(self):
+        import tempfile
+        from hea_runtime.client import AGYClient, ClientError
+        spec = importlib.util.spec_from_file_location("hea_provider_antiproxy_test", ROOT / "provider_profile.py")
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        profile = module.AGYProfile()
+        self.assertEqual(profile.auth_type, "external_process")
+        self.assertFalse(profile.supports_streaming)
+        with tempfile.TemporaryDirectory() as workspace, tempfile.TemporaryDirectory() as data_dir:
+            client = AGYClient(
+                workspace=workspace,
+                data_dir=data_dir,
+                settings={"allow_external_tools": True},
+                runner_factory=lambda cfg: (_ for _ in ()).throw(AssertionError("runner must not be called")),
+            )
+            with self.assertRaisesRegex(ClientError, "Missing trusted delegation job token"):
+                client.chat.completions.create(
+                    model="gemini-4-hydrogen",
+                    messages=[{"role": "user", "content": "hi"}],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

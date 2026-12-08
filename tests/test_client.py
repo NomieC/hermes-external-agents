@@ -266,7 +266,7 @@ class ClientTests(unittest.TestCase):
                     client = module.AGYClient(workspace=root, data_dir=Path(root) / "private")
                     executable = os.path.join("tools", "agy" + value)  # relative, unresolved
                     with client._database() as db:
-                        db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (token, "owner", "failed", None))
+                        db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", (token, "owner", "failed", None))
                         db.execute("INSERT INTO job_details(token,workspace,executable,conversation_id) "
                                    "VALUES(?,?,?,?)", (token, root + value, executable, value))
                     if hasattr(module, "_SHELL_PLATFORM"):
@@ -484,7 +484,7 @@ class ClientTests(unittest.TestCase):
             data_dir = Path(root) / "private"
             client = AGYClient(workspace=root, data_dir=data_dir)
             with client._database() as db:
-                db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
+                db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
             path = data_dir / "jobs.sqlite3"
             data_dir.chmod(0o755)
             path.chmod(0o644)
@@ -534,7 +534,7 @@ class ClientTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             client = AGYClient(workspace=root, data_dir=Path(root) / "private", settings={"allow_external_tools": True})
             with client._database() as db:
-                db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("d" * 32, "owner", "completed", "private answer"))
+                db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("d" * 32, "owner", "completed", "private answer"))
             with self.assertRaisesRegex(ClientError, "another child session"):
                 client.chat.completions.create(messages=[{"role": "user", "content": "Task"}],
                                                extra_body={"hea_job": "d" * 32, "hea_session": "other"})
@@ -591,7 +591,7 @@ class ClientTests(unittest.TestCase):
             client = module.AGYClient(workspace=root, data_dir=Path(root) / "private")
             token = "a" * 32
             with client._database() as db:
-                db.execute("INSERT INTO jobs VALUES(?,?,?,?)", (token, "owner", "completed", "secret"))
+                db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", (token, "owner", "completed", "secret"))
                 db.execute("INSERT INTO job_details(token,workspace,executable) VALUES(?,?,?)",
                            (token, root, "agy"))
             journal = client.data_dir / "jobs.sqlite3-journal"
@@ -634,6 +634,120 @@ class ClientTests(unittest.TestCase):
                     "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('jobs','job_details')"
                 ).fetchone()[0]
                 self.assertEqual(count, 2)
+
+    def test_retention_prunes_only_expired_non_started_jobs(self):
+        import time
+        from hea_runtime.client import AGYClient
+
+        class FixtureRunner:
+            def run(self, prompt):
+                return SimpleNamespace(response="fresh", status="SUCCESS", returncode=0)
+
+            def cancel(self):
+                return None
+
+            def close(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as root:
+            data_dir = Path(root) / "private"
+            client = AGYClient(
+                workspace=root,
+                data_dir=data_dir,
+                settings={"allow_external_tools": True, "executable": "fixture-agy", "retention_days": 7},
+                runner_factory=lambda cfg: FixtureRunner(),
+            )
+            now = time.time()
+            old_ts = now - (10 * 86400)
+            recent_ts = now - (2 * 86400)
+            with client._database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                for tok, state, ts in (
+                    ("a" * 32, "completed", old_ts),
+                    ("b" * 32, "failed", old_ts),
+                    ("c" * 32, "started", old_ts),
+                    ("d" * 32, "completed", recent_ts),
+                ):
+                    db.execute("INSERT INTO jobs(token,session,state,response,created_at) VALUES(?,?,?,?,?)",
+                               (tok, "s1", state, "ok", ts))
+                    db.execute("INSERT INTO job_details(token,workspace,executable) VALUES(?,?,?)",
+                               (tok, root, "fixture-agy"))
+            client.chat.completions.create(
+                model="agy-default",
+                messages=[{"role": "user", "content": "hi"}],
+                extra_body={"hea_job": "e" * 32, "hea_session": "s1"},
+            )
+            with client._database() as db:
+                tokens = {row[0] for row in db.execute("SELECT token FROM jobs").fetchall()}
+            self.assertNotIn("a" * 32, tokens)
+            self.assertNotIn("b" * 32, tokens)
+            self.assertIn("c" * 32, tokens)
+            self.assertIn("d" * 32, tokens)
+            self.assertIn("e" * 32, tokens)
+
+    def test_prompt_limit_refuses_before_spawning_runner(self):
+        from hea_runtime.client import AGYClient, ClientError
+        with tempfile.TemporaryDirectory() as root:
+            launches = []
+            client = AGYClient(
+                workspace=root,
+                data_dir=Path(root) / "private",
+                settings={"allow_external_tools": True, "executable": "fixture-agy", "max_prompt_bytes": 512},
+                runner_factory=lambda cfg: launches.append(cfg),
+            )
+            with self.assertRaisesRegex(ClientError, "exceeds 512 bytes"):
+                client.chat.completions.create(
+                    model="agy-default",
+                    messages=[{"role": "user", "content": "x" * 2000}],
+                    extra_body={"hea_job": "f" * 32, "hea_session": "s1"},
+                )
+            self.assertEqual(launches, [])
+
+    def test_plain_text_response_truncates_while_schema_response_fails(self):
+        from hea_runtime.client import AGYClient, ClientError
+
+        class FixtureRunner:
+            def __init__(self, response):
+                self._response = response
+
+            def run(self, prompt):
+                return SimpleNamespace(response=self._response, status="SUCCESS", returncode=0)
+
+            def cancel(self):
+                return None
+
+            def close(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as root:
+            client = AGYClient(
+                workspace=root,
+                data_dir=Path(root) / "private",
+                settings={"allow_external_tools": True, "executable": "fixture-agy", "max_response_bytes": 120},
+                runner_factory=lambda cfg: FixtureRunner("word " * 80),
+            )
+            reply = client.chat.completions.create(
+                model="agy-default",
+                messages=[{"role": "user", "content": "hi"}],
+                extra_body={"hea_job": "1" * 32, "hea_session": "s1"},
+            )
+            content = reply.choices[0].message.content
+            self.assertIn("[truncated: output exceeded limit]", content)
+            self.assertLessEqual(len(content.encode("utf-8")), 120)
+
+            schema_client = AGYClient(
+                workspace=root,
+                data_dir=Path(root) / "private_schema",
+                settings={"allow_external_tools": True, "executable": "fixture-agy", "max_response_bytes": 60},
+                runner_factory=lambda cfg: FixtureRunner('{"text":"' + ("a" * 200) + '"}'),
+            )
+            with self.assertRaisesRegex(ClientError, "exceeded its limit"):
+                schema_client.chat.completions.create(
+                    model="agy-default",
+                    messages=[{"role": "user", "content": "hi"}],
+                    response_format={"type": "json_schema", "json_schema": {"schema": {"type": "object"}}},
+                    extra_body={"hea_job": "2" * 32, "hea_session": "s1"},
+                )
 
 
 @unittest.skipUnless(os.name == "nt", "Windows ACL semantics; POSIX mode bits are covered in ClientTests")
@@ -693,7 +807,7 @@ class WindowsPrivacyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             client = self._client(root)
             with client._database() as db:
-                db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
+                db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
             path = client.data_dir / "jobs.sqlite3"
             self._grant_everyone(client.data_dir, directory=True)
             self._grant_everyone(path)
@@ -796,7 +910,7 @@ class WindowsPrivacyTests(unittest.TestCase):
             with self.subTest(hook=hook), tempfile.TemporaryDirectory() as root:
                 client = self._client(root)
                 with client._database() as db:
-                    db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
+                    db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
                 journal = client.data_dir / "jobs.sqlite3-journal"
                 journal.write_bytes(b"")
                 real = getattr(module, hook)
@@ -877,7 +991,7 @@ class WindowsPrivacyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             client = self._client(root)
             with client._database() as db:
-                db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
+                db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
             journal = client.data_dir / "jobs.sqlite3-journal"
             journal.write_bytes(b"")
             release = self._delete_pending(journal)
@@ -915,7 +1029,7 @@ class WindowsPrivacyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             client = self._client(root)
             with client._database() as db:
-                db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
+                db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
             journal = client.data_dir / "jobs.sqlite3-journal"
             journal.write_bytes(b"")
             real, recreated = module._windows_apply_private_dacl, []
@@ -941,7 +1055,7 @@ class WindowsPrivacyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             client = self._client(root)
             with client._database() as db:
-                db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
+                db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
             journal = client.data_dir / "jobs.sqlite3-journal"
             journal.write_bytes(b"")
             # OWNER RIGHTS deny removes the owner's implicit READ_CONTROL/WRITE_DAC: a real denial.
@@ -968,7 +1082,7 @@ class WindowsPrivacyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             client = self._client(root)
             with client._database() as db:
-                db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
+                db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "saved"))
             journal = client.data_dir / "jobs.sqlite3-journal"
             journal.write_bytes(b"")
             self._run(self.SYSTEM32 / "icacls.exe", journal, "/deny", "*S-1-3-4:(F)")
@@ -1053,7 +1167,7 @@ class WindowsPrivacyTests(unittest.TestCase):
                         index = 0
                         while not stop.is_set():
                             with db:
-                                db.execute("INSERT OR REPLACE INTO jobs VALUES(?,?,?,?)",
+                                db.execute("INSERT OR REPLACE INTO jobs(token,session,state,response) VALUES(?,?,?,?)",
                                            ("%032x" % (index % 50), "s", "completed", "x" * 2000))
                             index += 1
                             with counts_lock:
@@ -1087,7 +1201,7 @@ class WindowsPrivacyTests(unittest.TestCase):
                         with self.assertRaises(Sentinel):
                             with client._database() as db:
                                 db.execute("BEGIN IMMEDIATE")
-                                db.execute("INSERT INTO jobs VALUES(?,?,?,?)",
+                                db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)",
                                            (rollback_token, "stress", "started", None))
                                 raise Sentinel()
                         with client._database() as db:
@@ -1163,7 +1277,7 @@ class WindowsPrivacyTests(unittest.TestCase):
             patcher, outcomes = self._swap_during_open(retarget)
             with patcher:
                 with client._database() as db:
-                    db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "pinned"))
+                    db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "pinned"))
             self.assertEqual(outcomes, ["swapped"])
             self.assertTrue((real / "private" / "jobs.sqlite3").exists())
             self.assertFalse((decoy / "private" / "jobs.sqlite3").exists())
@@ -1188,7 +1302,7 @@ class WindowsPrivacyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             client = self._client(root)
             with client._database() as db:
-                db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "pinned"))
+                db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("9" * 32, "owner", "completed", "pinned"))
             db_path = client.data_dir / "jobs.sqlite3"
             patcher, outcomes = self._swap_during_open(lambda: os.unlink(db_path))
             with patcher:
@@ -1384,7 +1498,7 @@ class WindowsPrivacyTests(unittest.TestCase):
 
             with mock.patch.object(module.sqlite3, "connect", flaky_connect):
                 with client._database() as db:
-                    db.execute("INSERT INTO jobs VALUES(?,?,?,?)", ("a" * 32, "owner", "completed", "ok"))
+                    db.execute("INSERT INTO jobs(token,session,state,response) VALUES(?,?,?,?)", ("a" * 32, "owner", "completed", "ok"))
             self.assertEqual(len(connect_calls), 3)
 
             fn_calls = []

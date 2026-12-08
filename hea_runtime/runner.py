@@ -27,10 +27,12 @@ class RunnerConfig:
     command: str = "agy"
     workspace: str = "."
     mode: str = "plan"
-    timeout_seconds: float = 180
-    max_output_bytes: int = 4_000_000
+    timeout_seconds: float = 600
+    idle_timeout_seconds: float = 0
+    max_output_bytes: int = 1_000_000
     model: str = ""
     effort: str = "low"
+    add_dirs: tuple[str, ...] = ()
     json_schema: Optional[dict] = None
     event_callback: Optional[Callable[[dict], None]] = None
 
@@ -616,10 +618,26 @@ class AGYRunner:
             raise AGYError("Unsupported AGY mode")
         if config.timeout_seconds <= 0 or config.max_output_bytes <= 0:
             raise AGYError("Timeout and output limit must be positive")
+        idle_timeout = getattr(config, "idle_timeout_seconds", 0)
+        if isinstance(idle_timeout, bool) or not isinstance(idle_timeout, (int, float)) or idle_timeout < 0:
+            raise AGYError("Idle timeout must be non-negative")
+        self._idle_timeout_seconds = float(idle_timeout)
         workspace = Path(config.workspace).expanduser()
         if not workspace.is_dir():
             raise AGYError("Workspace must be an existing directory")
         self._workspace = str(workspace.resolve())
+        raw_add_dirs = getattr(config, "add_dirs", ()) or ()
+        if isinstance(raw_add_dirs, str) or not isinstance(raw_add_dirs, (list, tuple)):
+            raise AGYError("Additional directories must be a sequence of existing directories")
+        resolved_add_dirs = []
+        for entry in raw_add_dirs:
+            if not isinstance(entry, str) or not entry.strip():
+                raise AGYError("Additional directory must be an existing directory")
+            extra_path = Path(entry).expanduser()
+            if not extra_path.is_dir():
+                raise AGYError("Additional directory must be an existing directory")
+            resolved_add_dirs.append(str(extra_path.resolve()))
+        self._add_dirs = tuple(resolved_add_dirs)
         if os.name == "nt":
             resolved = _resolve_windows_executable(config.command)
             if resolved is None:
@@ -680,6 +698,8 @@ class AGYRunner:
         argv = [self._executable, "--print", prompt, "--output-format", "stream-json",
                 "--mode", self.config.mode, "--sandbox", "--print-timeout",
                 f"{self.config.timeout_seconds:g}s"]
+        for extra_dir in self._add_dirs:
+            argv.extend(["--add-dir", extra_dir])
         if self.config.model:
             argv.extend(["--model", self.config.model])
         if self.config.effort not in ("low", "medium", "high", "xhigh", "max"):
@@ -716,6 +736,7 @@ class AGYRunner:
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ)
             deadline = time.monotonic() + self.config.timeout_seconds
+            last_activity = time.monotonic()
             total = 0
             eof_deadline = None
             pending = bytearray()
@@ -727,18 +748,22 @@ class AGYRunner:
                 now = time.monotonic()
                 if now >= deadline:
                     raise AGYError("AGY run timed out", "timeout")
+                if self._idle_timeout_seconds > 0 and (now - last_activity) >= self._idle_timeout_seconds:
+                    raise AGYError("AGY run timed out due to stream inactivity", "timeout")
                 if observer.has_exited() and eof_deadline is None:
                     # Descendants may inherit pipes; don't wait for them indefinitely.
                     eof_deadline = min(deadline, now + 0.25)
                 if eof_deadline is not None and now >= eof_deadline:
                     break
-                events = selector.select(min(0.05, deadline-now,
+                idle_wait = max(0.001, (last_activity + self._idle_timeout_seconds) - now) if self._idle_timeout_seconds > 0 else 0.05
+                events = selector.select(min(0.05, deadline-now, idle_wait,
                                              max(0.001, eof_deadline-now) if eof_deadline else 0.05))
                 for key, _ in events:
                     chunk = os.read(key.fd, 65536)
                     if not chunk:
                         selector.unregister(key.fileobj)
                         continue
+                    last_activity = time.monotonic()
                     total += len(chunk)
                     if total > self.config.max_output_bytes:
                         raise AGYError("AGY output exceeded configured limit", "output_limit")
@@ -1020,21 +1045,28 @@ class AGYRunner:
                                                        name=f"agy-{name}-reader"))
                 readers.append((reader, stream))
             eof_deadline = None
+            last_activity = time.monotonic()
             while open_streams:
                 ensure_live()
                 check_streams()
                 now = time.monotonic()
+                if self._idle_timeout_seconds > 0 and (now - last_activity) >= self._idle_timeout_seconds:
+                    raise AGYError("AGY run timed out due to stream inactivity", "timeout")
                 if eof_deadline is None and process.poll() is not None:
                     # Descendants may inherit pipes; don't wait for them indefinitely.
                     eof_deadline = min(deadline, now + 0.25)
                 if eof_deadline is not None and now >= eof_deadline:
                     break
-                wait = min(0.05, deadline - now, max(0.001, eof_deadline - now) if eof_deadline else 0.05)
+                idle_wait = max(0.001, (last_activity + self._idle_timeout_seconds) - now) if self._idle_timeout_seconds > 0 else 0.05
+                wait = min(0.05, deadline - now, idle_wait, max(0.001, eof_deadline - now) if eof_deadline else 0.05)
                 try:
                     batch = [events.get(timeout=max(0.001, wait))]
                 except queue.Empty:
                     continue
-                consume(drain_nowait(batch))
+                items = drain_nowait(batch)
+                if any(chunk for _name, chunk in items if chunk):
+                    last_activity = time.monotonic()
+                consume(items)
             # Whichever way the loop ended (EOF or the post-exit grace period),
             # failures queued meanwhile and time spent in event callbacks count.
             check_streams()

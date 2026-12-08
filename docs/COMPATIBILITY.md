@@ -213,3 +213,11 @@ The owner approved native Hermes child wrapping. The plugin therefore uses publi
 Schema correction must not relaunch AGY. A completed job returns cached text; if that text fails a schema, the failure is returned instead of repeating mutations. The launch fence is scoped to a routed job token and child session, not a global deduplication service. Separate delegations are separate jobs.
 
 Hermes reports vendor cost as unknown in the live result even though its token and USD placeholders are zero. Those placeholders must not be interpreted as actual AGY usage accounting. Historical release checks did not verify live cancellation. Current development additionally verifies an early AGY timeout and cancel-after-init with reaping and no replay, not cancellation during writes or native UI fan-out. Detached completion, native interactive approvals and OS containment remain unverified. The configured workspace is not confinement, and process-group supervision cannot contain a process that intentionally detaches.
+
+## AGY CLI diagnostics and environment notes
+
+- **Vendor logs:** AGY writes CLI logs under `~/.gemini/antigravity-cli/log/cli-*.log` (inspect locally when diagnosing vendor-side failures; raw vendor logs stay private and are not surfaced in `AGYError`).
+- **Non-interactive version check:** Use `agy --version` rather than `agy version` (the subcommand is interactive and can fail without a TTY).
+- **Persistent CLI settings & workspace identity:** `~/.gemini/antigravity-cli/settings.json` holds `enableTerminalSandbox`, `trustedWorkspaces`, `allowNonWorkspaceAccess`, and `permissions.allow`; project workspace identity can also depend on `.antigravitycli`.
+- **WSL auth:** On WSL, AGY token storage is file-based rather than OS-keyring backed.
+- **Extra context roots:** Optional `add_dirs` plugin setting forwards existing directories via repeatable `--add-dir` (`agy.exe --help` lists `--add-dir`, `--log-file`, `--effort`, and `--mode`).

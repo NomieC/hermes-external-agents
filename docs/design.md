@@ -24,7 +24,8 @@ This project uses the native Hermes child wrapper rather than replacing Hermes's
   - **macOS arm64:** live-verified with AGY `1.5.2` (historical `1.4.6`) for foreground reads and bounded coding.
   - **Windows:** external deadline supervisor, atomic Job Object containment, native `.exe` resolution, and Win32 SQLite pinning/DACLs implemented and verified with offline/stress fixtures; live AGY CLI runs on Windows not yet executed.
   - **Linux:** POSIX process-group runner tested via fixtures; not live vendor-tested.
-- Modes: `plan` and `accept-edits` only (`effort` restricted to `low`). No permission bypass or interactive approval relay.
+- Modes: `plan` and `accept-edits` only (`effort` supports `low`, `medium`, `high`, `xhigh`, `max`; default `medium`). No permission bypass or interactive approval relay.
+- Whole-task delegation (anti-proxy contract): `external-agents-agy` is not a direct primary-chat provider (`supports_streaming=False`, `auth_type="external_process"`). `AGYClient` refuses requests without a trusted delegation `hea_job` token and child session so AGY always runs its own agent loop for the delegated task rather than acting as a raw model proxy.
 - Explicit consent (`allow_external_tools: true`) and local terminal policy (`terminal.backend: local`, `plugins.isolation: in_process`) are mandatory and fail closed.
 - `workspace` is a working directory, not an OS sandbox. Hermes tool allowlists do not restrict AGY's internal loop. Vendor login stays managed by AGY; this adapter never inspects or copies vendor token stores.
 
@@ -33,6 +34,7 @@ This project uses the native Hermes child wrapper rather than replacing Hermes's
 Each routed task generates a plugin-owned job token bound to the child session and profile home, claimed durably in `jobs.sqlite3` before spawning an external process.
 - Completed jobs return cached text on host retries (including schema-repair turns) without relaunching AGY.
 - Failed, timed-out, cancelled, truncated, or interrupted jobs remain terminal so mutating work is never automatically replayed.
+- Concurrency: `AGYClient` enforces an in-process single-flight lock (`blocking=False`) per data directory; parallel requests fail immediately with a busy error rather than queuing.
 - `job_details` stores bounded, sanitized metadata (`workspace`, `executable`, stream-validated `conversation_id`, terminal error code, duration, allowlisted event metadata) readable only by the owning child session via `hermes external-agents status`.
 - JSON schema handling forwards root `type: object` schemas via `--json-schema` (requiring AGY's internal `finish` tool to remain permitted); `{}` and non-object schemas fall back to JSON-only prompt instructions + host validation.
 - Unknown vendor token/cost placeholders in Hermes results represent unknown billing, not zero cost.
